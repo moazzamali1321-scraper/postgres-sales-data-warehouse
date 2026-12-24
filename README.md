@@ -2,9 +2,10 @@
 
 A data engineering portfolio project that builds a **star-schema sales data warehouse** in PostgreSQL. It has a Python-orchestrated ETL pipeline, **incremental loading**, UPSERT-based deduplication, data quality checks, reconciliation and pytest coverage.
 
-> **Current status: Phase 2 complete (environment and database setup), awaiting approval.**
+> **Current status: Phase 2 complete (environment and database setup): verified in the cloud and on Windows 11.**
 > Available now: validated configuration, a reusable PostgreSQL connection module, idempotent database and schema setup (`staging`, `warehouse`, `audit`), a connectivity checker and 52 pytest tests.
-> No tables, ETL or data loads exist yet. Verified in the **cloud** environment only; local Windows verification is pending.
+> No tables, ETL or data loads exist yet.
+> Verified: **cloud** (PostgreSQL 16.16, 52/52 tests) and **local Windows 11** (PostgreSQL 17.12 in Docker, all tests and connection check passed, as reported by the project owner).
 
 ---
 

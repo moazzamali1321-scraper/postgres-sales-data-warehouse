@@ -143,8 +143,8 @@ Full details: [etl_strategy.md](etl_strategy.md).
 
 | Environment | Purpose | PostgreSQL | Status |
 |---|---|---|---|
-| **Cloud development** | Build and run automated tests during each phase | 16.16, `sales_warehouse` + `sales_warehouse_test`, non-superuser role | ✅ Phase 2 verified (cloud only) |
-| **Local – Windows 11** | Your final verification run | Not yet identified. Recommended: reuse an existing 15+ server, else Docker `postgres:18-alpine` | ⏸️ Not set up; no installs without approval |
+| **Cloud development** | Claude builds and runs automated tests during each phase | 16.16 (native Linux), `sales_warehouse` + `sales_warehouse_test`, non-superuser role | ✅ Phase 2 verified by Claude |
+| **Local – Windows 11** | Your verification run and day-to-day use | **17.12 in Docker** (container `sales-warehouse-db`), `sales_warehouse` + `sales_warehouse_test`; Python 3.13.5 `.venv` on D | ✅ Phase 2 verified by you (2026-12-24) |
 
 Both environments run the **same code**. Differences are isolated in configuration (`.env`): host, port, database name, user and password. Paths are built with `pathlib` so they work on both Windows and Linux. Setup steps: [environment_setup.md](environment_setup.md).
 

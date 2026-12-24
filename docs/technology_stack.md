@@ -1,6 +1,6 @@
 # Technology Stack
 
-**Phase:** 1 (approved 2026-12-24); updated in Phase 2 with verified versions. Dependencies are declared in [`requirements.txt`](../requirements.txt) (exact pins). Setup steps: [environment_setup.md](environment_setup.md).
+**Phase:** 1 (approved 2026-12-24); updated in Phase 2 with verified cloud and local versions. Dependencies are declared in [`requirements.txt`](../requirements.txt) (exact pins). Setup steps: [environment_setup.md](environment_setup.md).
 
 ---
 
@@ -37,16 +37,16 @@ Apache Airflow, Spark, Docker Compose stacks, Kafka, dbt, cloud warehouses and O
 
 ## 2. Version Strategy
 
-| Component | Cloud dev (verified Phase 2) | Local Windows 11 (folder evidence only; nothing run) | Project target |
+| Component | Cloud dev (verified by Claude, Phase 2) | Local Windows 11 (verified and reported by you, 2026-12-24) | Project target |
 |---|---|---|---|
-| PostgreSQL server | 16.16 ✅ all tests pass | ❓ none in Windows program folders; may exist inside Docker or WSL (unconfirmed) | Code works on **14+**; use **15+** (14 is end-of-life); **18.x recommended** |
-| Python | 3.13.18 ✅ (cloud venv) | 3.13 and 3.14 folders present | **3.13** |
-| psycopg / psycopg-binary | 3.3.11 ✅ (bundled libpq 18.7) | not installed | **3.3.11** |
-| python-dotenv | 1.2.4 ✅ | not installed | **1.2.4** |
-| pandas | 3.1.2 ✅ (numpy 2.5.5 pulled in automatically) | not installed | **3.1.2** |
-| pytest | 9.2.0 ✅ | not installed | **9.2.0** |
-| Git | 2.43.0 ✅ | `C:\Program Files\Git` present; version not checked | any 2.x |
-| Docker | client only, no daemon (Docker steps **not** testable in the cloud) | Docker Desktop installed; data disk on `D:\DockerDesktopData` | Optional (Option A) |
+| PostgreSQL server | 16.16 ✅ all tests pass | **17.12** ✅ in Docker container `sales-warehouse-db`; all tests pass | Code works on **14+**; use **15+** (14 is end-of-life); 18.x for new installs |
+| Python | 3.13.18 ✅ (cloud venv) | **3.13.5** ✅ (project `.venv` on D) | **3.13** |
+| psycopg / psycopg-binary | 3.3.11 ✅ (bundled libpq 18.7) | 3.3.11 ✅ (installed from exact pins; `pip check` passed) | **3.3.11** |
+| python-dotenv | 1.2.4 ✅ | 1.2.4 ✅ (exact pin) | **1.2.4** |
+| pandas | 3.1.2 ✅ (numpy 2.5.5 pulled in automatically) | 3.1.2 ✅ (exact pin) | **3.1.2** |
+| pytest | 9.2.0 ✅ | 9.2.0 ✅ (exact pin) | **9.2.0** |
+| Git | 2.43.0 ✅ | ✅ in use (repository initialised, commit `4bd43b9`); version not reported | any 2.x |
+| Docker | client only, no daemon (Docker steps **not** testable in the cloud) | ✅ Docker Desktop running PostgreSQL 17.12; storage on D | Used locally for PostgreSQL |
 
 **PostgreSQL support status** (postgresql.org, checked 2026-12-24): 19, 18, 17, 16 and 15 are supported. **14 left support on 12 Nov 2026.** 18.x is recommended for the local server because it is mature, current and supported until Nov 2030. 19.0 is too new for a stable portfolio setup.
 

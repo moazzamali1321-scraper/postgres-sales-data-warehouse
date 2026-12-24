@@ -11,14 +11,14 @@
 | Phase | Title | Status | Tested in cloud | Verified locally (Windows 11) |
 |---|---|---|---|---|
 | 1 | Project Understanding & Requirements | ✅ **Completed and approved** (2026-12-24) | Documentation checks only | Not applicable: no runnable code |
-| 2 | Environment & Database Setup | ✅ **Cloud implementation approved** (2026-12-24) · ⏸️ **local pending** | ✅ 52/52 pytest passed (×2 runs) + CLI checks | ⏸️ **Not run.** Read-only discovery (Step 0) in progress: you reported an existing PostgreSQL 17 Docker image |
-| 3+ | Defined by future phase prompts | ⏸️ Not started | – | – |
+| 2 | Environment & Database Setup | ✅ **Completed**: cloud verified and locally verified (2026-12-24) | ✅ 52/52 pytest passed (×2 runs) + CLI checks (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you): 41 unit + all integration tests passed, connection check passed (PostgreSQL 17.12 in Docker) |
+| 3+ | Defined by future phase prompts | ⏸️ Not started: waiting for your explicit authorisation | – | – |
 
-> **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" is recorded **only** after you run the steps on your Windows PC and the output is reviewed. **No local test has been run yet.**
+> **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" = run by you on the Windows 11 PC and reported back. Claude cannot execute commands on that machine, so local results are recorded **as you reported them**.
 
 ---
 
-## Phase 2 – Environment & Database Setup ✅ cloud approved · ⏸️ local pending
+## Phase 2 – Environment & Database Setup ✅ Completed (cloud + local)
 
 **Objective:** Prepare the Python and PostgreSQL environment, create the database and schemas, and provide reusable configuration and connection components. No tables, ETL or loading.
 
@@ -75,14 +75,43 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | Tables created in project schemas | ✅ 0 (Phase 2 scope respected) |
 | Docker / PostgreSQL 18 | ⚠️ Not testable in the cloud (no Docker daemon; only PostgreSQL 16 is available) |
 
-### Local Windows status
+### Verified local environment (Windows 11, reported 2026-12-24)
 
-| Step (environment_setup.md Part B) | Status |
+| Item | Value |
 |---|---|
-| Step 0 discovery | ⏸️ waiting for you to run it |
-| PostgreSQL server | ⏸️ option to be chosen (reuse existing / Docker / native) |
-| `.venv` + requirements | ⏸️ not created (must be created on your PC, not copied) |
-| `init_db`, `check_connection`, `pytest` | ⏸️ not run |
+| OS | Windows 11 |
+| Python | 3.13.5, in `D:\postgres-sales-data-warehouse\.venv` (created on the PC, not copied) |
+| PostgreSQL | **17.12** in Docker container **`sales-warehouse-db`** (the existing PostgreSQL 17 setup was reused; no PostgreSQL 18 installed) |
+| Main database | `sales_warehouse` |
+| Test database | `sales_warehouse_test` |
+| Storage | Docker storage and all project files on the D drive |
+| Configuration | `.env` (connection settings) and `.env.postgres` (container settings) in the project root; both git-ignored |
+| Git | Repository initialised; initial commit `4bd43b9` |
+
+### Local Windows test results (run and reported by you, not executed by Claude)
+
+| Test | Result |
+|---|---|
+| `.venv` created with Python 3.13.5 | ✅ |
+| `pip install -r requirements.txt` | ✅ |
+| `pip check` | ✅ passed |
+| Unit tests (`pytest -m "not integration"`) | ✅ 41/41 passed |
+| Integration tests against `sales_warehouse_test` | ✅ all passed (exact count not reported; the suite has 11) |
+| Combined `python -m pytest -v` | ✅ passed |
+| `python -m src.database.check_connection` | ✅ passed |
+| Schemas `staging`, `warehouse`, `audit` | ✅ verified |
+
+### Cloud vs local at a glance
+
+| | Cloud (Claude) | Local Windows 11 (you) |
+|---|---|---|
+| Python | 3.13.18 | 3.13.5 |
+| PostgreSQL | 16.16 (native, Linux) | 17.12 (Docker) |
+| Unit tests | 41/41 ✅ | 41/41 ✅ |
+| Integration tests | 11/11 ✅ (×2) | all ✅ |
+| Connection check | ✅ | ✅ |
+| Schema setup re-run safety | ✅ psql ×2 + Python ×2 | not separately reported |
+| Who ran it | Claude | You |
 
 ### Decisions and findings
 
@@ -91,7 +120,7 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | P2-01 | Control schema is `audit` (Phase 2 spec); all docs updated from `etl` |
 | P2-02 | Settings use `DB_*` / `TEST_DB_*` names; `.env` loaded by python-dotenv; real environment variables take precedence |
 | P2-03 | PostgreSQL 14 reached end of support on 2026-11-12. Code still works on 14+, but local recommendation is **18.x**; `check_connection` warns on 14 |
-| P2-04 | Recommended local route: reuse an existing 15+ server if Step 0 finds one, else Docker `postgres:18-alpine` (volume at `/var/lib/postgresql`); native portable on D if RAM is tight |
+| P2-04 | Recommended local route: reuse an existing 15+ server if Step 0 finds one, else Docker `postgres:18-alpine`. **Outcome:** the existing PostgreSQL 17.12 Docker setup was reused (container `sales-warehouse-db`); 17 is supported until Nov 2029 |
 | P2-05 | `init_db.py` added so Windows needs no `psql` |
 | P2-06 | Integration tests isolated: `TEST_DB_*` settings, `_test` name guard, never drop anything |
 
@@ -99,9 +128,10 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 
 | # | Item |
 |---|---|
-| O-01 | Choose the local PostgreSQL option after running Step 0 (no installs until you approve) |
-| O-02 | Run Part B on Windows and send the outputs, so local results can be recorded |
+| O-01 | ✅ Closed: local PostgreSQL = existing Docker PostgreSQL 17.12 |
+| O-02 | ✅ Closed: Part B run on Windows; results recorded above |
 | O-03 | Optional later: a least-privilege application role instead of `postgres` for ETL |
+| O-04 | Optional check: confirm no secrets were committed, with `git ls-files | Select-String '\.env'` (expected output: only `.env.example`) |
 
 ---
 
@@ -198,4 +228,5 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | 2026-12-24 | 1 | Initial documentation set created |
 | 2026-12-24 | 1 | Phase 1 approved. Raw dataset + checksum saved, `requirements.txt` and `.gitignore` added, licensing and acquisition documented, approved decisions and rules recorded |
 | 2026-12-24 | 2 | Config, connection module, setup SQL, init and check CLIs, 52 tests, environment_setup.md; `etl`→`audit`, `PG*`→`DB_*` renames across docs. Cloud-verified; local pending |
-| 2026-12-24 | 2 | Cloud implementation approved. Step 0 expanded into a read-only Docker/PostgreSQL 17 discovery checklist; waiting for your local output. No local setup started |
+| 2026-12-24 | 2 | Cloud implementation approved. Step 0 expanded into a read-only Docker/PostgreSQL 17 discovery checklist |
+| 2026-12-24 | 2 | **Phase 2 completed.** Local Windows 11 verification reported (Python 3.13.5, PostgreSQL 17.12 in Docker `sales-warehouse-db`, all tests and connection check passed; Git commit `4bd43b9`). Documentation only; no code or database changes |

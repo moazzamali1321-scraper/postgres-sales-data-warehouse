@@ -1,12 +1,12 @@
 # Environment Setup
 
 **Phase:** 2 – Environment & Database Setup
-**Last verified:** 2026-12-24
+**Last verified:** 2026-12-24. Cloud: by Claude. Local Windows 11: by you (results reported back)
 
 This guide has two separate parts:
 
 - **[Part A – Cloud development environment](#part-a--cloud-development-environment)**: where the code was built and tested by Claude. Results there are **cloud results only**.
-- **[Part B – Local Windows 11 setup](#part-b--local-windows-11-setup)**: the steps **you** run on your PC. **None of Part B has been executed yet.**
+- **[Part B – Local Windows 11 setup](#part-b--local-windows-11-setup)**: the steps **you** run on your PC. ✅ **Completed and verified on Windows 11 on 2026-12-24** (see [Verified local configuration](#verified-local-configuration)).
 
 ---
 
@@ -15,7 +15,7 @@ This guide has two separate parts:
 | Software | Version | Needed for | Notes |
 |---|---|---|---|
 | Python | **3.13** | All project code | Already installed on your PC (`py -3.13`) |
-| PostgreSQL server | **15 or later; 18.x recommended** | The warehouse | 14 reached end of community support on 12 Nov 2026. See [§3](#3-postgresql-options-windows) |
+| PostgreSQL server | **15 or later** (17.12 verified locally; 16.16 verified in the cloud) | The warehouse | 14 reached end of community support on 12 Nov 2026. For a *new* install, 18.x is recommended. See [§3](#3-postgresql-options-windows) |
 | Git | any 2.x | Version control | Already installed on your PC |
 | `psql` client | optional | Running the `.sql` setup scripts directly | Not required: `python -m src.database.init_db` does the same job |
 | Python packages | see [`requirements.txt`](../requirements.txt) | – | psycopg 3.3.11 (binary, bundles libpq 18.7), python-dotenv 1.2.4, pandas 3.1.2, pytest 9.2.0 |
@@ -45,6 +45,42 @@ Cloud test results are recorded in [PROJECT_PROGRESS.md](../PROJECT_PROGRESS.md)
 
 > All commands are **Windows PowerShell**, run from `D:\postgres-sales-data-warehouse` unless stated otherwise.
 > Nothing below installs anything until you choose to run it.
+
+### Verified local configuration
+
+This is the setup actually in use on your PC, reported on 2026-12-24 after running Part B. Claude cannot run commands on this machine, so these are **your** results.
+
+| Item | Value |
+|---|---|
+| OS | Windows 11 |
+| Python | 3.13.5, virtual environment `D:\postgres-sales-data-warehouse\.venv` |
+| PostgreSQL | **17.12**, Docker container **`sales-warehouse-db`** (existing PostgreSQL 17 setup reused; Option A with version 17 instead of 18) |
+| Databases | `sales_warehouse` (main), `sales_warehouse_test` (integration tests) |
+| Schemas | `staging`, `warehouse`, `audit`: verified |
+| Storage | Docker storage and all project files on the D drive |
+| Configuration files | `.env` (project connection settings) and `.env.postgres` (container settings), both git-ignored by the `.env` / `.env.*` rules. Real values are not recorded in the docs |
+| Git | Repository initialised in the project folder; initial commit `4bd43b9` |
+
+| Local check | Result (reported) |
+|---|---|
+| `pip install -r requirements.txt` + `pip check` | ✅ passed |
+| `pytest -m "not integration"` | ✅ 41/41 passed |
+| Integration tests (`sales_warehouse_test`) | ✅ all passed |
+| `python -m pytest -v` (combined) | ✅ passed |
+| `python -m src.database.check_connection` | ✅ passed; 3/3 schemas present |
+
+**Daily use with this setup:**
+
+```powershell
+cd D:\postgres-sales-data-warehouse
+docker start sales-warehouse-db          # if it is not already running
+.\.venv\Scripts\Activate.ps1
+python -m src.database.check_connection  # expect: Connection check PASSED
+# ... work ...
+docker stop sales-warehouse-db           # optional, frees RAM
+```
+
+> Steps 0–9 below remain the reference for rebuilding the environment on another machine.
 
 ### 2. Step 0 – Read-only discovery (run first)
 
@@ -159,7 +195,7 @@ git --version
 
 #### Recommendation
 
-1. **Run Step 0 first.** If it finds an existing PostgreSQL **15+** (a container, service or WSL server), **reuse it**. That needs no installation.
+1. **Run Step 0 first.** If it finds an existing PostgreSQL **15+** (a container, service or WSL server), **reuse it**. That needs no installation. *(This is what happened on your PC: the existing PostgreSQL 17.12 container was reused.)*
 2. Otherwise use **Option A (Docker)**. It is the simplest: Docker Desktop is already installed, its storage is already on D, it is one command, and it is cleanly removable. Stop the container (and Docker Desktop) when you're not working to free RAM.
 3. If Docker Desktop makes your PC too slow, use **Option B (native portable)**. It uses the least RAM.
 4. Option C is not recommended: it modifies your WSL distro and offers no advantage over A or B here.
