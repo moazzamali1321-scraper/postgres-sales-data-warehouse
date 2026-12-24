@@ -1,0 +1,36 @@
+# ---- Secrets: never commit ----
+.env
+.env.*
+!.env.example
+
+# ---- Python ----
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pip-cache/
+*.egg-info/
+
+# ---- Data: the raw dataset is not committed (licence not formally stated) ----
+# Only the checksum file is tracked, so anyone can verify their own download.
+data/raw/*
+!data/raw/*.sha256
+data/incoming/
+data/archive/
+data/processed/
+
+# ---- Logs and runtime output ----
+logs/
+*.log
+
+# ---- Database backups ----
+backups/
+*.dump
+*.backup
+
+# ---- Editors and OS ----
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+.DS_Store

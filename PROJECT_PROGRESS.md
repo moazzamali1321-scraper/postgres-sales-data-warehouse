@@ -1,0 +1,201 @@
+# Project Progress
+
+**Project:** PostgreSQL Sales Data Warehouse
+**Location:** `D:\postgres-sales-data-warehouse`
+**Last updated:** 2026-12-24
+
+---
+
+## Phase Status
+
+| Phase | Title | Status | Tested in cloud | Verified locally (Windows 11) |
+|---|---|---|---|---|
+| 1 | Project Understanding & Requirements | ✅ **Completed and approved** (2026-12-24) | Documentation checks only | Not applicable: no runnable code |
+| 2 | Environment & Database Setup | ✅ **Cloud implementation approved** (2026-12-24) · ⏸️ **local pending** | ✅ 52/52 pytest passed (×2 runs) + CLI checks | ⏸️ **Not run.** Read-only discovery (Step 0) in progress: you reported an existing PostgreSQL 17 Docker image |
+| 3+ | Defined by future phase prompts | ⏸️ Not started | – | – |
+
+> **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" is recorded **only** after you run the steps on your Windows PC and the output is reviewed. **No local test has been run yet.**
+
+---
+
+## Phase 2 – Environment & Database Setup ✅ cloud approved · ⏸️ local pending
+
+**Objective:** Prepare the Python and PostgreSQL environment, create the database and schemas, and provide reusable configuration and connection components. No tables, ETL or loading.
+
+### Environment assessment (2026-12-24)
+
+| Item | Local Windows 11 (folder names only; no commands could run) | Cloud |
+|---|---|---|
+| Python | 3.13 and 3.14 folders present (`AppData\Local\Programs\Python`) | 3.13.18 |
+| Git | `C:\Program Files\Git` present; version unknown | 2.43.0 |
+| PostgreSQL | Not found in Windows program folders. Docker/WSL contents can't be inspected | 16.16 running |
+| Docker | Docker Desktop installed; disk on `D:\DockerDesktopData\DockerDesktopWSL` | Client only, no daemon |
+| WSL | Ubuntu disk folder `D:\WSL\Ubuntu` | n/a |
+| Project dir | `D:\postgres-sales-data-warehouse` ✅ | mirrored for testing |
+| `requirements.txt` | Present (Phase 1); unchanged in Phase 2 | Installed exactly; `pip check` clean |
+| `.gitignore` | Present; `.env` ignored, `.env.example` tracked (re-verified) | – |
+| Local shell | ❌ Still unavailable: needs ~17 GB of free disk space | – |
+
+### Deliverables
+
+| File | Purpose |
+|---|---|
+| `.env.example` | Configuration template (tracked; no real credentials) |
+| `pytest.ini` | Test paths, `integration` marker, strict markers |
+| `sql/setup/01_create_database.sql` | Creates `sales_warehouse` if missing (psql `\gexec`; `-v db_name=` override) |
+| `sql/setup/02_create_schemas.sql` | `staging`, `warehouse`, `audit` + descriptions (plain SQL, idempotent) |
+| `src/__init__.py`, `src/logging_config.py` | Package marker; shared logging setup |
+| `src/database/__init__.py` | Public API exports |
+| `src/database/config.py` | python-dotenv loading, validation, clear errors, password-safe `DatabaseConfig` |
+| `src/database/connection.py` | psycopg 3 `get_connection()` + `database_connection()` context manager, timeouts, sanitised errors with hints |
+| `src/database/init_db.py` | Python equivalent of the setup SQL (no psql needed on Windows) |
+| `src/database/check_connection.py` | Version, current database, schema checks, exit codes 0–4 |
+| `tests/conftest.py`, `tests/unit/*` (3 files) | 41 unit tests, no database needed |
+| `tests/integration/*` (2 files) | 11 integration tests; skipped unless `TEST_DB_NAME` is set; refuses names not ending in `_test` |
+| `docs/environment_setup.md` | New: cloud vs local setup, PostgreSQL options, PowerShell steps, troubleshooting |
+
+Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/technology_stack.md`, plus `docs/etl_strategy.md` and `docs/data_model.md` (control schema renamed `etl` → `audit`, settings renamed `PG*` → `DB_*`, database renamed `sales_dwh` → `sales_warehouse`, as specified in Phase 2).
+
+### Cloud test results (cloud only, not local)
+
+| Test | Result |
+|---|---|
+| `pip install -r requirements.txt` in a fresh Python 3.13.18 venv | ✅ all pins installed; `pip check` clean |
+| psql: `01_create_database.sql` ×2 | ✅ run 1 created the database; run 2 skipped it; exit 0 both |
+| psql: `02_create_schemas.sql` ×2 | ✅ run 2 printed "already exists, skipping"; exit 0 both |
+| `python -m src.database.init_db` ×2 | ✅ exit 0 both; idempotent |
+| `python -m src.database.check_connection` | ✅ exit 0: PostgreSQL 16.16, `sales_warehouse`, 3/3 schemas |
+| Failure: unknown database / wrong password / missing settings / schemas missing / closed port | ✅ exit 2 / 2 / 1 / 3 / 2, each with a clear hint |
+| Password leak scan of all CLI output | ✅ 0 occurrences |
+| Connect-timeout path (unroutable host) | ⚠️ **Not testable in the cloud**: the sandbox refuses instead of hanging. Covered by a unit test that checks the timeout is passed to libpq |
+| `pytest` without a test DB | ✅ 40 passed, 11 skipped (before the final unit test was added) |
+| `pytest` with `sales_warehouse_test` (created fresh by the Python initialiser) | ✅ **52 passed**, then **52 passed** again on re-run |
+| `pytest -m "not integration"` | ✅ 41 passed, 11 deselected |
+| Safety guard with `TEST_DB_NAME=sales_warehouse` | ✅ refused before touching the database (exit 2) |
+| Tables created in project schemas | ✅ 0 (Phase 2 scope respected) |
+| Docker / PostgreSQL 18 | ⚠️ Not testable in the cloud (no Docker daemon; only PostgreSQL 16 is available) |
+
+### Local Windows status
+
+| Step (environment_setup.md Part B) | Status |
+|---|---|
+| Step 0 discovery | ⏸️ waiting for you to run it |
+| PostgreSQL server | ⏸️ option to be chosen (reuse existing / Docker / native) |
+| `.venv` + requirements | ⏸️ not created (must be created on your PC, not copied) |
+| `init_db`, `check_connection`, `pytest` | ⏸️ not run |
+
+### Decisions and findings
+
+| # | Item |
+|---|---|
+| P2-01 | Control schema is `audit` (Phase 2 spec); all docs updated from `etl` |
+| P2-02 | Settings use `DB_*` / `TEST_DB_*` names; `.env` loaded by python-dotenv; real environment variables take precedence |
+| P2-03 | PostgreSQL 14 reached end of support on 2026-11-12. Code still works on 14+, but local recommendation is **18.x**; `check_connection` warns on 14 |
+| P2-04 | Recommended local route: reuse an existing 15+ server if Step 0 finds one, else Docker `postgres:18-alpine` (volume at `/var/lib/postgresql`); native portable on D if RAM is tight |
+| P2-05 | `init_db.py` added so Windows needs no `psql` |
+| P2-06 | Integration tests isolated: `TEST_DB_*` settings, `_test` name guard, never drop anything |
+
+### Open items
+
+| # | Item |
+|---|---|
+| O-01 | Choose the local PostgreSQL option after running Step 0 (no installs until you approve) |
+| O-02 | Run Part B on Windows and send the outputs, so local results can be recorded |
+| O-03 | Optional later: a least-privilege application role instead of `postgres` for ETL |
+
+---
+
+## Phase 1 – Project Understanding & Requirements ✅
+
+**Objective:** Define the business scope, requirements, source data, architecture, dimensional model, ETL strategy and technology stack. Nothing is implemented in this phase.
+
+### Deliverables
+
+| File | Content | Status |
+|---|---|---|
+| `README.md` | Overview, status, dataset source/licence/checksum, document index | ✅ |
+| `PROJECT_PROGRESS.md` | This file | ✅ |
+| `requirements.txt` | Approved, pinned Python dependencies | ✅ |
+| `.gitignore` | Excludes `.env`, `.venv`, pip cache, logs, backups, raw data | ✅ |
+| `data/raw/superstore_raw.csv` | Pinned raw dataset (never modified; git-ignored) | ✅ |
+| `data/raw/superstore_raw.csv.sha256` | Checksum for verification (tracked in Git) | ✅ |
+| `docs/business_requirements.md` | Scenario, BR-01…BR-15, measures, reconciliation baseline, NFRs | ✅ |
+| `docs/source_data.md` | Dataset evaluation, columns, counts, 13 DQ findings, licensing, acquisition record | ✅ |
+| `docs/architecture.md` | 5-layer architecture, incremental flow, folder plan | ✅ |
+| `docs/data_model.md` | Star schema, grain, keys, constraints, traceability | ✅ |
+| `docs/etl_strategy.md` | Load, watermark, dedup, DQ checks, error handling, approved rules | ✅ |
+| `docs/technology_stack.md` | Stack, approved dependencies, versions, local setup notes | ✅ |
+
+### Verification performed
+
+| Check | Where | Result |
+|---|---|---|
+| Project folder | Local PC | `D:\postgres-sales-data-warehouse` exists; access granted to this folder only |
+| Local software discovery (folder names only) | Local PC | Python 3.13/3.14 and Git found; Docker Desktop and WSL Ubuntu data folders on D. **PostgreSQL not found** in standard Windows paths |
+| Local command execution | Local PC | ❌ Not possible: the desktop shell needs ~17 GB of free disk space. Not pursued, to protect C drive space |
+| PostgreSQL accessibility | Cloud | ✅ 16.16 started and answered queries |
+| Dataset profiling | Cloud (pandas) | 9,994 × 21 profiled; 13 DQ findings |
+| Raw file on D drive | Local PC via file bridge | ✅ Saved, read back, SHA-256 matches |
+| Windows wheel availability | Cloud (download test) | ✅ All 4 pinned packages have `cp313-win_amd64` / pure-Python wheels |
+| `.gitignore` behaviour | Cloud (throw-away `git init`) | ✅ Raw CSV ignored, `.sha256` tracked (details in the final report) |
+| Documentation consistency | Cloud (automated script) | ✅ All files present; 0 broken links; BR-01…BR-15 traced to the model; DQ references defined |
+| Mermaid diagrams | Cloud (Mermaid 11 parser) | ✅ 6/6 parse. Not yet viewed rendered on GitHub |
+
+### Approved decisions (2026-12-24)
+
+| # | Decision |
+|---|---|
+| A-01 | **Project path:** keep `D:\postgres-sales-data-warehouse`; do not move. (The `D:\Projects\…` path in the Phase 1 prompt is superseded.) |
+| A-02 | **Dataset:** Sample Superstore (21 columns, 9,994 lines, 2014–2017), SHA-256 `58fb59c6…6c4b7a97` |
+| A-03 | **Dataset file:** the cloud-verified copy is saved in `data\raw\` and kept out of Git; source, checksum, encoding, licensing and acquisition are documented in `docs/source_data.md` |
+| A-04 | **Dependencies:** `psycopg[binary]` and `python-dotenv` added (alongside pandas and pytest) in `requirements.txt` |
+| A-05 | **DQ-06 duplicates:** Row IDs 3406 and 3407 are **both loaded** and flagged with a DQ warning; neither is deleted |
+
+### Project rules (approved)
+
+| # | Rule |
+|---|---|
+| P-01 | Preserve the raw source data without modification |
+| P-02 | All cleaning and corrections go through documented transformation logic |
+| P-03 | Incremental loading is idempotent: re-running a batch creates no duplicates |
+| P-04 | Late-arriving records are detected, flagged and UPSERTed, not dropped |
+| P-05 | Source-to-warehouse reconciliation checks for every batch and for the full history |
+| P-06 | Product business key = (Product ID, Product Name) |
+| P-07 | Cloud and local Windows test results are reported separately |
+| P-08 | Local testing is never reported as passed until it has been run on the Windows PC |
+| P-09 | All project files and datasets stay on the D drive |
+
+### Design decisions (from Phase 1 analysis)
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-01 | Develop and test in the cloud; deliverables saved to the D drive | Your instruction |
+| D-02 | Fact grain = one source order line (Row ID) | Order + product is not unique (DQ-07) |
+| D-03 | `dim_store` replaced by `dim_location` | The source has no stores; location varies per order (DQ-08) |
+| D-04 | `INSERT … ON CONFLICT` instead of `MERGE` | Works on PostgreSQL 9.5+; local version unknown |
+| D-05 | Order Date watermark + 7-day look-back + UPSERT | The source has no update timestamp (DQ-13) |
+| D-06 | SCD Type 1 | No attribute history in the source |
+
+### Still open (not blocking Phase 2)
+
+| # | Item | Needed by |
+|---|---|---|
+| O-01 | Local PostgreSQL route → moved to Phase 2 open items | – |
+| O-02 | Tunable defaults: look-back of 7 days, reject threshold of 5% | Can change any time through `.env` |
+
+### Limitations
+
+- Local Python, Git and PostgreSQL details are inferred from folder names only; no local commands could be run.
+- Dataset figures were verified on a GitHub mirror of the Kaggle file (Kaggle is blocked from the cloud environment).
+- No formal dataset licence exists; the raw file is therefore kept out of Git.
+
+---
+
+## Change Log
+
+| Date | Phase | Change |
+|---|---|---|
+| 2026-12-24 | 1 | Initial documentation set created |
+| 2026-12-24 | 1 | Phase 1 approved. Raw dataset + checksum saved, `requirements.txt` and `.gitignore` added, licensing and acquisition documented, approved decisions and rules recorded |
+| 2026-12-24 | 2 | Config, connection module, setup SQL, init and check CLIs, 52 tests, environment_setup.md; `etl`→`audit`, `PG*`→`DB_*` renames across docs. Cloud-verified; local pending |
+| 2026-12-24 | 2 | Cloud implementation approved. Step 0 expanded into a read-only Docker/PostgreSQL 17 discovery checklist; waiting for your local output. No local setup started |
