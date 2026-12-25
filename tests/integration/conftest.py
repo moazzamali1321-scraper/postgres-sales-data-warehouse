@@ -4,17 +4,21 @@ Safety rules:
 * Tests are skipped unless TEST_DB_NAME is configured (environment or .env).
 * TEST_DB_NAME must end with "_test", so the main warehouse database (or any
   other user database) can never be targeted by mistake.
-* Tests only create the database/schemas if missing. They never drop anything.
+* Tests only create the database, schemas and tables if missing. They never
+  drop anything, and row-level tests run inside transactions that are rolled back.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 
+import psycopg
 import pytest
 from dotenv import load_dotenv
 
 from src.database.config import DEFAULT_ENV_FILE, TEST_PREFIX, DatabaseConfig, load_database_config
+from src.database.connection import get_connection
 from src.database.init_db import initialise_database
 
 pytestmark = pytest.mark.integration
@@ -38,6 +42,22 @@ def test_db_config() -> DatabaseConfig:
 
 @pytest.fixture(scope="session")
 def initialised_test_db(test_db_config: DatabaseConfig) -> DatabaseConfig:
-    """Create the test database and schemas (idempotent) once per session."""
+    """Create the test database, schemas and warehouse tables (idempotent) once per session."""
     initialise_database(test_db_config)
     return test_db_config
+
+
+@pytest.fixture
+def rollback_conn(initialised_test_db: DatabaseConfig) -> Iterator[psycopg.Connection]:
+    """Connection whose work is ALWAYS rolled back, so tests never persist data.
+
+    An outer transaction is opened immediately; ``with conn.transaction():``
+    blocks inside a test therefore become savepoints, not commits.
+    """
+    conn = get_connection(initialised_test_db)
+    try:
+        conn.execute("SELECT 1")  # open the outer transaction
+        yield conn
+    finally:
+        conn.rollback()
+        conn.close()

@@ -1,6 +1,6 @@
 # ETL Strategy
 
-**Phase:** 1 – Design only. **No ETL code has been written.**
+**Phase:** 1 – Design (updated in Phase 3 to match the implemented schema). **No ETL code has been written yet.**
 
 ---
 
@@ -47,8 +47,8 @@ sequenceDiagram
 |---|---|
 | 1 | Verify the raw file's SHA-256 against [source_data.md](source_data.md) §2 |
 | 2 | Split the raw file by Order Date: `batch_000_initial_2014-2016.csv` (6,682 lines) and `batch_001_2017-01.csv` … `batch_012_2017-12.csv` |
-| 3 | Create the schemas, tables, constraints and the dimension "unknown" members |
-| 4 | Populate `dim_date` (2014-01-01 → 2018-12-31) with `generate_series` |
+| 3 | Create the schemas, tables, constraints and the dimension Unknown members. ✅ **Done in Phase 3** by `python -m src.database.init_db` (`sql/ddl/warehouse/01–07`) |
+| 4 | Populate `dim_date` (2014-01-01 → 2018-12-31, 1,826 rows). ✅ **Done in Phase 3** (`08_populate_dim_date.sql`) |
 | 5 | Initialise `audit.watermark` with `last_order_date = NULL` |
 | 6 | Run the pipeline on `batch_000`, which goes through exactly the same code path as an incremental batch |
 | 7 | Reconcile the warehouse totals against the batch file |
@@ -75,11 +75,13 @@ The initial load is simply **the first batch**. There is no separate "full load"
 | T-03 | `LPAD(postal_code, 5, '0')` | DQ-02 |
 | T-04 | Cast `Row ID`, `Quantity` → integer; `Sales`, `Discount`, `Profit` → numeric | type safety |
 | T-05 | Convert from Windows-1252 to UTF-8 (handled by `COPY … ENCODING`) | DQ-03 |
-| T-06 | `gross_sales_amount = sales / (1 − discount)` | BR-11 |
-| T-07 | `discount_amount = gross_sales_amount − sales` | BR-11 |
-| T-08 | `cost_amount = sales − profit` | BR-12 |
+| T-06 | `gross_sales_amount = sales / (1 − discount)`. **Computed by PostgreSQL** (STORED generated column on `fact_sales`); not calculated in the transform | BR-11 |
+| T-07 | `discount_amount = gross_sales_amount − sales`. **Computed by PostgreSQL** (generated column) | BR-11 |
+| T-08 | `cost_amount = sales − profit`. **Computed by PostgreSQL** (generated column) | BR-12 |
 | T-09 | `date_key = to_char(date, 'YYYYMMDD')::int` for order and ship date | dim_date lookup |
 | T-10 | In-batch dedup: `DISTINCT ON (source_row_id)`, keeping the highest `source_line_no` | duplicate handling |
+
+The transform therefore produces only the source measures (`sales`, `quantity`, `discount`, `profit`); the three derived measures are always consistent with them. Formulas confirmed in Phase 3 against `business_requirements.md` §3 (Sales is net of discount).
 
 Casting is done with **safe validation first** (regex or `pg_input_is_valid` on PostgreSQL 16+, with a regex fallback for older versions). A bad value therefore sends its row to quarantine instead of aborting the batch.
 
@@ -109,12 +111,12 @@ WHERE (dim_customer.customer_name, dim_customer.segment)
 
 ## 6. Fact Loading
 
-1. Join `stg_sales_clean` to every dimension on its business key to get surrogate keys. A missed lookup falls back to `-1` (unknown) and is counted as a DQ failure.
-2. `INSERT … ON CONFLICT (source_row_id) DO UPDATE … WHERE … IS DISTINCT FROM …`.
+1. Join `stg_sales_clean` to every dimension on its business key to get surrogate keys. A missed lookup in a **non-date** dimension falls back to `-1` (Unknown) and is counted as a DQ failure. `dim_date` has no Unknown member: order and ship dates must match a real date (rows with bad dates were already quarantined).
+2. `INSERT … ON CONFLICT (source_row_id) DO UPDATE … WHERE … IS DISTINCT FROM …`. Insert and update only the source columns (`quantity`, `sales_amount`, `discount_rate`, `profit_amount`, keys, `order_id`, `batch_id`) and set `updated_at = now()`. `gross_sales_amount`, `discount_amount` and `cost_amount` are generated columns: PostgreSQL rejects writes to them and recalculates them automatically.
 3. `RETURNING (xmax = 0) AS inserted` counts **inserted vs updated** rows. Unchanged rows = clean rows − inserted − updated.
 4. Store the counts in `audit.batch_log`.
 
-**Why `INSERT … ON CONFLICT` rather than `MERGE`?** It works on every supported PostgreSQL version (9.5+), whereas `MERGE` needs 15+. Your local version is not yet known, so this keeps the design portable.
+**Why `INSERT … ON CONFLICT` rather than `MERGE`?** It works on every supported PostgreSQL version (9.5+), whereas `MERGE` needs 15+. Both environments (16.16 cloud, 17.12 local) support either, but `ON CONFLICT` keeps the design portable.
 
 ---
 
@@ -169,7 +171,7 @@ flowchart LR
 | DQ-C05 | Postal code is 5 digits after padding | Row-level | Quarantine row |
 | DQ-C06 | Region, Segment, Ship Mode, Category in allowed value lists | Row-level | Quarantine row |
 | DQ-C07 | Rejected rows ≤ `ETL_MAX_REJECT_PCT` of the batch (default 5%) | Blocking | Fail batch |
-| DQ-C08 | No unknown (`-1`) foreign keys in `fact_sales` for this batch | Blocking | Fail batch |
+| DQ-C08 | No Unknown (`-1`) customer, product, location or ship-mode keys in `fact_sales` for this batch | Blocking | Fail batch |
 | DQ-C09 | Content duplicates with different Row IDs | Warning | Log the Row IDs in `dq_results`; load all rows |
 | DQ-C10 | Late-arriving rows (older than the look-back) | Warning | Log only |
 | DQ-C11 | **Reconciliation:** clean rows = inserted + updated + unchanged | Blocking | Fail batch |
@@ -216,7 +218,7 @@ Full-history reconciliation (after all batches are loaded) must match the raw-fi
 | R-02 | Incremental loads are **idempotent**: re-running any batch creates no duplicates (§7, §8) |
 | R-03 | Late-arriving rows are flagged (DQ-C10) and UPSERTed, never silently dropped (§7) |
 | R-04 | Source-to-warehouse reconciliation (DQ-C11, DQ-C12) is mandatory for every batch, plus a full-history check |
-| R-05 | Product business key = (`product_id`, `product_name`) for the dimension UPSERT and the fact lookup |
+| R-05 | Product business key = (`product_id`, `product_name`) for the dimension UPSERT and the fact lookup (re-verified in Phase 3: 32 IDs carry two distinct, concurrently sold products) |
 | R-06 | DQ-06 duplicates (Row IDs 3406/3407) are both loaded, with a warning |
 | R-07 | Cloud test results and local Windows results are reported separately |
 

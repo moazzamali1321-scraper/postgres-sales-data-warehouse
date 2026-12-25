@@ -115,6 +115,11 @@ These figures were calculated with pandas directly from the raw CSV in the **clo
 | Total profit (`SUM(Profit)`) | 286,397.02 |
 | Total units (`SUM(Quantity)`) | 37,873 |
 | Average order value | 458.61 |
+| Total gross sales (derived: `SUM(Sales / (1 − Discount))`) | 2,863,935.04 |
+| Total discount amount (derived: gross − sales) | 566,734.1797 |
+| Total cost (derived: `SUM(Sales − Profit)`) | 2,010,803.8386 |
+
+The three derived totals were added in Phase 3, calculated with exact decimal arithmetic in the cloud. Rounding each row to 4 decimal places (as the warehouse's generated columns do) changes none of them.
 
 ---
 

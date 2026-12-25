@@ -1,15 +1,21 @@
-"""Create the warehouse database and its schemas (idempotent).
+"""Create the warehouse database, its schemas and the star schema (idempotent).
 
-Python equivalent of ``sql/setup/01_create_database.sql`` and
-``sql/setup/02_create_schemas.sql``, for machines without ``psql`` (psycopg's
-binary package does not include it).
+Python equivalent of running, in order:
+
+1. ``sql/setup/01_create_database.sql``  (create the database if missing)
+2. ``sql/setup/02_create_schemas.sql``   (staging, warehouse, audit)
+3. ``sql/ddl/warehouse/NN_*.sql``        (Phase 3: dimension and fact tables,
+   Unknown members, date dimension), in file-name order
+
+for machines without ``psql`` (psycopg's binary package does not include it).
+Every script is safe to re-run; nothing is ever dropped.
 
 Usage (from the project root)::
 
     python -m src.database.init_db                  # uses DB_* settings
     python -m src.database.init_db --skip-create-database
-
-Phase 2 scope: database + schemas only. No tables are created.
+    python -m src.database.init_db --schemas-only   # Phase 2 behaviour: no tables
+    python -m src.database.init_db --test           # test database (TEST_DB_* settings)
 """
 
 from __future__ import annotations
@@ -23,7 +29,9 @@ from psycopg import sql
 
 from src.database.config import (
     DEFAULT_ENV_FILE,
+    DEFAULT_PREFIX,
     PROJECT_ROOT,
+    TEST_PREFIX,
     ConfigurationError,
     DatabaseConfig,
     load_database_config,
@@ -35,6 +43,12 @@ from src.logging_config import configure_logging
 logger = logging.getLogger(__name__)
 
 SCHEMA_SCRIPT = PROJECT_ROOT / "sql" / "setup" / "02_create_schemas.sql"
+WAREHOUSE_DDL_DIR = PROJECT_ROOT / "sql" / "ddl" / "warehouse"
+
+
+def warehouse_ddl_scripts() -> list[Path]:
+    """Warehouse DDL scripts (``NN_*.sql``) in the order they must run."""
+    return sorted(WAREHOUSE_DDL_DIR.glob("[0-9][0-9]_*.sql"))
 
 
 def database_exists(config: DatabaseConfig) -> bool:
@@ -77,29 +91,61 @@ def apply_sql_script(config: DatabaseConfig, script: Path) -> None:
     logger.info("Applied %s to %r", script.relative_to(PROJECT_ROOT).as_posix(), config.dbname)
 
 
-def initialise_database(config: DatabaseConfig, *, create_database: bool = True) -> None:
-    """Create the database (optional) and apply the schema script."""
+def initialise_database(
+    config: DatabaseConfig,
+    *,
+    create_database: bool = True,
+    include_warehouse: bool = True,
+) -> None:
+    """Create the database (optional), the schemas and (optionally) the star schema.
+
+    Args:
+        config: Target database settings.
+        create_database: Create ``config.dbname`` first if it does not exist.
+        include_warehouse: Also apply the Phase 3 warehouse DDL scripts.
+
+    Raises:
+        FileNotFoundError: If ``include_warehouse`` is set but no DDL scripts exist.
+    """
     if create_database:
         create_database_if_missing(config)
     apply_sql_script(config, SCHEMA_SCRIPT)
+    if include_warehouse:
+        scripts = warehouse_ddl_scripts()
+        if not scripts:
+            raise FileNotFoundError(f"No warehouse DDL scripts found in {WAREHOUSE_DDL_DIR}")
+        for script in scripts:
+            apply_sql_script(config, script)
 
 
 def main(argv: list[str] | None = None) -> int:
     """Command-line entry point. Returns a process exit code."""
-    parser = argparse.ArgumentParser(description="Create the sales_warehouse database and schemas.")
+    parser = argparse.ArgumentParser(
+        description="Create the sales_warehouse database, schemas and star schema (safe to re-run)."
+    )
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Path to the .env file")
     parser.add_argument(
         "--skip-create-database",
         action="store_true",
-        help="Only create schemas (the database must already exist)",
+        help="Do not create the database (it must already exist)",
     )
+    parser.add_argument(
+        "--schemas-only",
+        action="store_true",
+        help="Create schemas only, without the warehouse tables (Phase 2 behaviour)",
+    )
+    parser.add_argument("--test", action="store_true", help="Target the test database (TEST_DB_* settings)")
     args = parser.parse_args(argv)
 
     try:
         configure_logging(load_log_level(args.env_file))
-        config = load_database_config(env_file=args.env_file)
+        config = load_database_config(prefix=TEST_PREFIX if args.test else DEFAULT_PREFIX, env_file=args.env_file)
         logger.info("Initialising %s", config.safe_target)
-        initialise_database(config, create_database=not args.skip_create_database)
+        initialise_database(
+            config,
+            create_database=not args.skip_create_database,
+            include_warehouse=not args.schemas_only,
+        )
     except ConfigurationError as exc:
         configure_logging("INFO")  # LOG_LEVEL itself may be the invalid setting
         logger.error("Configuration error: %s", exc)

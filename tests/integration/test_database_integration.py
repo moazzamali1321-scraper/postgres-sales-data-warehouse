@@ -56,13 +56,19 @@ def test_initialisation_is_rerunnable(initialised_test_db):
         assert find_schemas(conn, REQUIRED_SCHEMAS) == sorted(REQUIRED_SCHEMAS)
 
 
-def test_no_tables_created_in_phase_2(initialised_test_db):
+def test_tables_per_schema_after_phase_3(initialised_test_db):
+    """Replaces the Phase 2 'no tables' test (decision D8): Phase 3 creates exactly
+    the six star-schema tables in warehouse, and nothing in staging or audit yet."""
     with database_connection(initialised_test_db) as conn:
-        count = conn.execute(
-            "SELECT count(*) FROM pg_tables WHERE schemaname = ANY(%s)",
-            (list(REQUIRED_SCHEMAS),),
-        ).fetchone()[0]
-    assert count == 0
+        rows = dict(
+            conn.execute(
+                "SELECT n.nspname, count(t.tablename) FROM pg_namespace n "
+                "LEFT JOIN pg_tables t ON t.schemaname = n.nspname "
+                "WHERE n.nspname = ANY(%s) GROUP BY n.nspname",
+                (list(REQUIRED_SCHEMAS),),
+            ).fetchall()
+        )
+    assert rows == {"staging": 0, "warehouse": 6, "audit": 0}
 
 
 def test_run_checks_reports_success(initialised_test_db):

@@ -1,0 +1,255 @@
+"""Verify the warehouse star schema against the approved design.
+
+Checks tables, columns (type, nullability, identity, generated, defaults),
+constraints, foreign keys, indexes, unknown members and the date dimension.
+Read-only: it never changes the database.
+
+Usage (from the project root)::
+
+    python -m src.database.verify_schema          # main database (DB_* settings)
+    python -m src.database.verify_schema --test   # test database (TEST_DB_* settings)
+
+Exit codes:
+    0 - schema matches the specification
+    1 - configuration error
+    2 - could not connect
+    3 - schema differs from the specification (each difference is logged)
+    4 - unexpected database error while checking
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import psycopg
+from psycopg import sql
+
+from src.database import schema_spec as spec
+from src.database.config import (
+    DEFAULT_ENV_FILE,
+    DEFAULT_PREFIX,
+    TEST_PREFIX,
+    ConfigurationError,
+    load_database_config,
+    load_log_level,
+)
+from src.database.connection import DatabaseConnectionError, database_connection
+from src.logging_config import configure_logging
+
+logger = logging.getLogger(__name__)
+
+EXIT_OK, EXIT_CONFIG, EXIT_CONNECT, EXIT_MISMATCH, EXIT_DB_ERROR = 0, 1, 2, 3, 4
+
+_COLUMNS_SQL = """
+SELECT c.relname,
+       a.attname,
+       format_type(a.atttypid, a.atttypmod),
+       a.attnotnull,
+       a.attidentity,
+       a.attgenerated,
+       pg_get_expr(d.adbin, d.adrelid)
+FROM pg_attribute a
+JOIN pg_class c      ON c.oid = a.attrelid
+JOIN pg_namespace n  ON n.oid = c.relnamespace
+LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE n.nspname = %s AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY c.relname, a.attnum
+"""
+
+_CONSTRAINTS_SQL = """
+SELECT c.relname, k.conname, k.contype
+FROM pg_constraint k
+JOIN pg_class c     ON c.oid = k.conrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = %s AND k.contype IN ('p', 'u', 'c', 'f')
+"""
+
+_FOREIGN_KEYS_SQL = """
+SELECT k.conname, src_col.attname, ref.relname, ref_col.attname
+FROM pg_constraint k
+JOIN pg_namespace n      ON n.oid = k.connamespace
+JOIN pg_class ref        ON ref.oid = k.confrelid
+JOIN pg_attribute src_col ON src_col.attrelid = k.conrelid AND src_col.attnum = k.conkey[1]
+JOIN pg_attribute ref_col ON ref_col.attrelid = k.confrelid AND ref_col.attnum = k.confkey[1]
+WHERE n.nspname = %s AND k.contype = 'f'
+"""
+
+_INDEXES_SQL = """
+SELECT i.relname, t.relname, a.attname
+FROM pg_index x
+JOIN pg_class i     ON i.oid = x.indexrelid
+JOIN pg_class t     ON t.oid = x.indrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.indkey[0]
+WHERE n.nspname = %s
+"""
+
+ActualColumn = tuple[str, bool, str, str, str | None]  # type, not_null, identity, generated, default
+
+
+def compare_columns(
+    expected: Mapping[str, Sequence[spec.ColumnSpec]],
+    actual: Mapping[str, Mapping[str, ActualColumn]],
+) -> list[str]:
+    """Return human-readable differences between expected and actual columns."""
+    problems: list[str] = []
+    for table, columns in expected.items():
+        live = actual.get(table)
+        if live is None:
+            problems.append(f"missing table warehouse.{table}")
+            continue
+        expected_names = [c.name for c in columns]
+        for extra in sorted(set(live) - set(expected_names)):
+            problems.append(f"{table}: unexpected column {extra}")
+        for col in columns:
+            if col.name not in live:
+                problems.append(f"{table}: missing column {col.name}")
+                continue
+            data_type, not_null, identity, generated, default = live[col.name]
+            where = f"{table}.{col.name}"
+            if data_type != col.data_type:
+                problems.append(f"{where}: type {data_type!r}, expected {col.data_type!r}")
+            if not_null != col.not_null:
+                problems.append(f"{where}: NOT NULL is {not_null}, expected {col.not_null}")
+            if (identity == "a") != col.identity:
+                problems.append(f"{where}: identity is {identity!r}, expected {'a' if col.identity else 'none'}")
+            if (generated == "s") != col.generated:
+                problems.append(
+                    f"{where}: generated is {generated!r}, expected {'s (STORED)' if col.generated else 'none'}"
+                )
+            if col.default is not None and default != col.default:
+                problems.append(f"{where}: default {default!r}, expected {col.default!r}")
+    for table in sorted(set(actual) - set(expected)):
+        problems.append(f"unexpected table warehouse.{table}")
+    return problems
+
+
+def compare_named(kind: str, expected: Mapping[str, object], actual: Mapping[str, object]) -> list[str]:
+    """Compare name -> attribute mappings (constraints, foreign keys, indexes)."""
+    problems = [f"missing {kind} {name}" for name in sorted(set(expected) - set(actual))]
+    for name in sorted(set(expected) & set(actual)):
+        if expected[name] != actual[name]:
+            problems.append(f"{kind} {name}: found {actual[name]!r}, expected {expected[name]!r}")
+    return problems
+
+
+def verify_warehouse(conn: psycopg.Connection) -> list[str]:
+    """Return a list of differences from the specification (empty = all good)."""
+    schema = spec.WAREHOUSE_SCHEMA
+    problems: list[str] = []
+
+    actual_columns: dict[str, dict[str, ActualColumn]] = {}
+    for table, column, *details in conn.execute(_COLUMNS_SQL, (schema,)).fetchall():
+        actual_columns.setdefault(table, {})[column] = tuple(details)  # type: ignore[assignment]
+    problems += compare_columns(spec.TABLE_COLUMNS, actual_columns)
+
+    actual_constraints: dict[str, str] = {}
+    for table, name, contype in conn.execute(_CONSTRAINTS_SQL, (schema,)).fetchall():
+        if contype != "f":
+            actual_constraints[f"{table}.{name}"] = contype
+    expected_constraints = {
+        f"{table}.{name}": contype
+        for table, constraints in spec.TABLE_CONSTRAINTS.items()
+        for name, contype in constraints.items()
+    }
+    problems += compare_named("constraint", expected_constraints, actual_constraints)
+    for extra in sorted(set(actual_constraints) - set(expected_constraints)):
+        problems.append(f"unexpected constraint {extra}")
+
+    actual_fks = {name: (col, ref, ref_col) for name, col, ref, ref_col in conn.execute(_FOREIGN_KEYS_SQL, (schema,))}
+    problems += compare_named("foreign key", spec.FACT_FOREIGN_KEYS, actual_fks)
+
+    actual_indexes = {name: (table, column) for name, table, column in conn.execute(_INDEXES_SQL, (schema,))}
+    problems += compare_named("index", spec.SECONDARY_INDEXES, actual_indexes)
+
+    if not problems:  # data checks only make sense once the structure is right
+        problems += _verify_seed_data(conn)
+    return problems
+
+
+def _verify_seed_data(conn: psycopg.Connection) -> list[str]:
+    problems: list[str] = []
+    for table, key in spec.UNKNOWN_MEMBER_TABLES.items():
+        query = sql.SQL("SELECT count(*) FROM {} WHERE {} = -1").format(
+            sql.Identifier(spec.WAREHOUSE_SCHEMA, table), sql.Identifier(key)
+        )
+        count = conn.execute(query).fetchone()[0]
+        if count != 1:
+            problems.append(f"{table}: expected exactly 1 Unknown member (key -1), found {count}")
+
+    rows, first, last, span = conn.execute(
+        "SELECT count(*), min(full_date)::text, max(full_date)::text, "
+        "max(full_date) - min(full_date) + 1 FROM warehouse.dim_date"
+    ).fetchone()
+    if (rows, first, last) != (spec.DIM_DATE_ROWS, spec.DIM_DATE_FIRST, spec.DIM_DATE_LAST):
+        problems.append(
+            f"dim_date: {rows} rows {first}..{last}, expected {spec.DIM_DATE_ROWS} rows "
+            f"{spec.DIM_DATE_FIRST}..{spec.DIM_DATE_LAST}"
+        )
+    elif span != rows:
+        problems.append(f"dim_date: dates are not contiguous ({rows} rows over {span} days)")
+    return problems
+
+
+def row_counts(conn: psycopg.Connection) -> dict[str, int]:
+    """Row count per warehouse table (informational)."""
+    return {
+        table: conn.execute(
+            sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(spec.WAREHOUSE_SCHEMA, table))
+        ).fetchone()[0]
+        for table in spec.EXPECTED_TABLES
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command-line entry point. Returns a process exit code (see module docstring)."""
+    parser = argparse.ArgumentParser(description="Verify the warehouse star schema.")
+    parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Path to the .env file")
+    parser.add_argument("--test", action="store_true", help="Check the test database (TEST_DB_* settings)")
+    args = parser.parse_args(argv)
+
+    try:
+        configure_logging(load_log_level(args.env_file))
+        config = load_database_config(prefix=TEST_PREFIX if args.test else DEFAULT_PREFIX, env_file=args.env_file)
+    except ConfigurationError as exc:
+        configure_logging("INFO")
+        logger.error("Configuration error: %s", exc)
+        return EXIT_CONFIG
+
+    logger.info("Verifying warehouse schema in %s", config.safe_target)
+    try:
+        with database_connection(config) as conn:
+            problems = verify_warehouse(conn)
+            counts = row_counts(conn) if not problems else {}
+    except DatabaseConnectionError as exc:
+        logger.error("%s", exc)
+        return EXIT_CONNECT
+    except psycopg.Error as exc:
+        logger.error("Database error during verification: %s", " ".join(str(exc).split()))
+        return EXIT_DB_ERROR
+
+    if problems:
+        for problem in problems:
+            logger.error("MISMATCH: %s", problem)
+        logger.error("Schema verification FAILED (%d difference(s))", len(problems))
+        return EXIT_MISMATCH
+
+    for table, count in counts.items():
+        logger.info("%-14s rows: %d", table, count)
+    logger.info(
+        "Schema verification PASSED: %d tables, %d primary/unique/check constraints, %d foreign keys, "
+        "%d secondary indexes",
+        len(spec.EXPECTED_TABLES),
+        sum(len(c) for c in spec.TABLE_CONSTRAINTS.values()),
+        len(spec.FACT_FOREIGN_KEYS),
+        len(spec.SECONDARY_INDEXES),
+    )
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,10 +2,10 @@
 
 A data engineering portfolio project that builds a **star-schema sales data warehouse** in PostgreSQL. It has a Python-orchestrated ETL pipeline, **incremental loading**, UPSERT-based deduplication, data quality checks, reconciliation and pytest coverage.
 
-> **Current status: Phase 2 complete (environment and database setup): verified in the cloud and on Windows 11.**
-> Available now: validated configuration, a reusable PostgreSQL connection module, idempotent database and schema setup (`staging`, `warehouse`, `audit`), a connectivity checker and 52 pytest tests.
-> No tables, ETL or data loads exist yet.
-> Verified: **cloud** (PostgreSQL 16.16, 52/52 tests) and **local Windows 11** (PostgreSQL 17.12 in Docker, all tests and connection check passed, as reported by the project owner).
+> **Current status: Phase 3 (star schema implementation) is implemented and cloud-verified; local Windows verification is pending.**
+> Available now: validated configuration, a reusable PostgreSQL connection module, idempotent setup of the database, schemas (`staging`, `warehouse`, `audit`) and the **star schema** (5 dimensions + `fact_sales`, constraints, indexes, Unknown members, 1,826-day date dimension), connection and schema verification commands, and 173 pytest tests.
+> No source data is loaded yet (ETL comes in a later phase).
+> Verified: Phase 2 in the **cloud** and on **local Windows 11** (PostgreSQL 17.12 in Docker, reported by the project owner). Phase 3 in the **cloud** (PostgreSQL 16.16, 173/173 tests ×2); local run pending.
 
 ---
 
@@ -98,8 +98,9 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 
 Copy-Item .env.example .env        # then edit .env with your connection details
-python -m src.database.init_db     # creates sales_warehouse + schemas (safe to re-run)
+python -m src.database.init_db     # database + schemas + star schema (safe to re-run)
 python -m src.database.check_connection
+python -m src.database.verify_schema  # star schema matches the spec
 pytest -m "not integration"        # unit tests; see the setup guide for integration tests
 ```
 
@@ -109,7 +110,8 @@ pytest -m "not integration"        # unit tests; see the setup guide for integra
 ├── data/raw/            superstore_raw.csv (git-ignored) + .sha256
 ├── docs/                project documentation
 ├── sql/setup/           01_create_database.sql, 02_create_schemas.sql
-├── src/database/        config, connection, init_db, check_connection
+├── sql/ddl/warehouse/   01–06 tables, 07 Unknown members, 08 date dimension
+├── src/database/        config, connection, init_db, check_connection, schema_spec, verify_schema
 ├── src/logging_config.py
 ├── tests/unit/          no database needed
 ├── tests/integration/   dedicated *_test database only

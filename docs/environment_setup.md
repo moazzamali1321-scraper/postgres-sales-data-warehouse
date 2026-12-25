@@ -76,6 +76,7 @@ cd D:\postgres-sales-data-warehouse
 docker start sales-warehouse-db          # if it is not already running
 .\.venv\Scripts\Activate.ps1
 python -m src.database.check_connection  # expect: Connection check PASSED
+python -m src.database.verify_schema     # expect: Schema verification PASSED (after Phase 3)
 # ... work ...
 docker stop sales-warehouse-db           # optional, frees RAM
 ```
@@ -306,9 +307,9 @@ Fill in the values for your server (Option A or B: `DB_USER=postgres` and the pa
 
 Rules: `.env` is git-ignored and `.env.example` is tracked. Real environment variables override `.env`. Missing required values stop the program with a message that lists every missing variable.
 
-### 6. Database Creation and Schema Initialisation
+### 6. Database Creation, Schemas and Star Schema
 
-Both methods are **safe to run repeatedly**. They create only what is missing and never drop anything.
+Both methods are **safe to run repeatedly**. They create only what is missing and never drop, truncate or delete anything.
 
 **Method 1 – Python (no psql needed, recommended):**
 
@@ -316,7 +317,13 @@ Both methods are **safe to run repeatedly**. They create only what is missing an
 python -m src.database.init_db
 ```
 
-This creates the `sales_warehouse` database (UTF-8) if it is missing, then runs `sql/setup/02_create_schemas.sql`.
+This creates the `sales_warehouse` database (UTF-8) if it is missing, runs `sql/setup/02_create_schemas.sql`, and then (since Phase 3) runs every `sql/ddl/warehouse/NN_*.sql` script in order: the star schema tables, Unknown members and the date dimension.
+
+| Option | Effect |
+|---|---|
+| `--test` | Target the test database (`TEST_DB_*` settings) instead of `DB_*` |
+| `--schemas-only` | Phase 2 behaviour: schemas only, no warehouse tables |
+| `--skip-create-database` | Do not create the database (it must already exist) |
 
 **Method 2 – psql** (for example, the `psql` inside the Docker container):
 
@@ -328,14 +335,23 @@ Get-Content sql\setup\02_create_schemas.sql  | docker exec -i sales-warehouse-pg
 # Option B native: use the bundled psql
 & D:\PostgreSQL\18\pgsql\bin\psql.exe -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f sql\setup\01_create_database.sql
 & D:\PostgreSQL\18\pgsql\bin\psql.exe -h localhost -U postgres -d sales_warehouse -v ON_ERROR_STOP=1 -f sql\setup\02_create_schemas.sql
+
+# Phase 3 warehouse DDL, in order (your container is sales-warehouse-db)
+Get-ChildItem sql\ddl\warehouse\*.sql | Sort-Object Name | ForEach-Object {
+  Get-Content $_.FullName | docker exec -i sales-warehouse-db psql -U postgres -d sales_warehouse -v ON_ERROR_STOP=1
+}
 ```
 
 | Script | Creates | Re-run behaviour |
 |---|---|---|
 | `sql/setup/01_create_database.sql` | Database `sales_warehouse` (or `-v db_name=...`) | Skipped if it exists (`WHERE NOT EXISTS` + `\gexec`) |
 | `sql/setup/02_create_schemas.sql` | Schemas `staging`, `warehouse`, `audit`, with descriptions | `CREATE SCHEMA IF NOT EXISTS`; comments are overwritten |
+| `sql/ddl/warehouse/01_dim_date.sql` … `05_dim_ship_mode.sql` | The five dimension tables, constraints, comments | `CREATE TABLE IF NOT EXISTS` |
+| `sql/ddl/warehouse/06_fact_sales.sql` | `fact_sales`, 6 foreign keys, checks, generated measures, 7 indexes | `CREATE TABLE` / `CREATE INDEX IF NOT EXISTS` |
+| `sql/ddl/warehouse/07_seed_unknown_members.sql` | Key `-1` Unknown member in the four non-date dimensions | `ON CONFLICT DO NOTHING` |
+| `sql/ddl/warehouse/08_populate_dim_date.sql` | 1,826 dates, 2014-01-01 → 2018-12-31 | `ON CONFLICT (date_key) DO NOTHING` |
 
-No tables are created in Phase 2.
+**Known limitation:** `CREATE TABLE IF NOT EXISTS` does not change an existing table whose definition differs. `verify_schema` (§7.1) detects such drift. Future structural changes will ship as new numbered `ALTER` scripts.
 
 ### 7. Connectivity Check
 
@@ -355,6 +371,29 @@ It loads `.env`, connects, runs `SELECT version();` and `SELECT current_database
 
 `echo $LASTEXITCODE` shows the code after the command finishes.
 
+#### 7.1 Schema verification (Phase 3)
+
+```powershell
+python -m src.database.verify_schema          # main database
+python -m src.database.verify_schema --test   # test database
+```
+
+Read-only. It compares the live `warehouse` schema with `src/database/schema_spec.py`:
+- all 6 tables, and every column's type, nullability, identity, generated and default setting;
+- the 37 primary/unique/check constraints, 6 foreign keys and 7 secondary indexes;
+- exactly one Unknown member per non-date dimension;
+- 1,826 contiguous `dim_date` rows.
+
+It then prints the row count per table.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | `Schema verification PASSED` |
+| 1 | Configuration error |
+| 2 | Could not connect |
+| 3 | Differences found (each logged as `MISMATCH: …`) |
+| 4 | Unexpected database error |
+
 ### 8. Testing
 
 ```powershell
@@ -372,7 +411,16 @@ pytest -v
 
 - Integration tests are **skipped** unless `TEST_DB_NAME` is set.
 - They **refuse to run** if `TEST_DB_NAME` does not end in `_test`, so they can never touch `sales_warehouse`.
-- They create the test database and schemas if missing and never drop anything.
+- They create the test database, schemas and warehouse tables if missing, and never drop anything.
+- Row-level tests (constraint and generated-column behaviour) run inside transactions that are **rolled back**, so the test database keeps only the seed data.
+
+**Expected counts (Phase 3, as of cloud verification):**
+
+| Command | Expected result |
+|---|---|
+| `pytest -m "not integration"` | 101 passed, 72 deselected |
+| `pytest -v` without `TEST_DB_NAME` | 101 passed, 72 skipped |
+| `pytest -v` with `TEST_DB_NAME=sales_warehouse_test` | **173 passed** |
 
 ### 9. Troubleshooting
 
@@ -391,6 +439,9 @@ pytest -v
 | `Workspace unavailable … needs up to 17 GB` (Claude's local shell) | Low free disk space for Claude's desktop shell | Not needed: you run Part B yourself and share the output |
 | Integration tests all skipped | `TEST_DB_NAME` not set | Add the `TEST_DB_*` lines to `.env` |
 | `Refusing to run integration tests` | `TEST_DB_NAME` doesn't end in `_test` | Use `sales_warehouse_test` |
+| `verify_schema` reports `missing table warehouse.…` | Phase 3 DDL not applied yet | `python -m src.database.init_db` (or `--test` for the test database) |
+| `verify_schema` reports a type or constraint `MISMATCH` on an existing table | Table was created earlier with a different definition (`IF NOT EXISTS` doesn't alter it) | Report the output; a numbered `ALTER` script is the fix, never a manual drop |
+| `cannot insert a non-DEFAULT value into column …` | Writing to an identity key or a generated measure | Omit that column; PostgreSQL fills it |
 
 ### 10. What to Send Back After Running Part B
 

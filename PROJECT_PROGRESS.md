@@ -12,9 +12,100 @@
 |---|---|---|---|---|
 | 1 | Project Understanding & Requirements | ✅ **Completed and approved** (2026-12-24) | Documentation checks only | Not applicable: no runnable code |
 | 2 | Environment & Database Setup | ✅ **Completed**: cloud verified and locally verified (2026-12-24) | ✅ 52/52 pytest passed (×2 runs) + CLI checks (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you): 41 unit + all integration tests passed, connection check passed (PostgreSQL 17.12 in Docker) |
-| 3+ | Defined by future phase prompts | ⏸️ Not started: waiting for your explicit authorisation | – | – |
+| 3 | Data Warehouse Design & Schema Implementation | 🟡 **Implemented and cloud-verified** (2026-12-24) · ⏸️ local pending | ✅ 173/173 pytest passed (×2 runs, plus 173/173 on a brand-new database) + `verify_schema` PASSED (PostgreSQL 16.16) | ⏸️ **Not run yet.** Commands in the Phase 3 section below |
+| 4+ | Defined by future phase prompts | ⏸️ Not started | – | – |
 
 > **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" = run by you on the Windows 11 PC and reported back. Claude cannot execute commands on that machine, so local results are recorded **as you reported them**.
+
+---
+
+## Phase 3 – Data Warehouse Design & Schema Implementation 🟡 cloud verified · ⏸️ local pending
+
+**Objective:** Implement the approved star schema in the `warehouse` schema (5 dimensions + `fact_sales`), with keys, constraints, indexes, Unknown members and the date dimension. No source data, staging logic or ETL.
+
+### Approved decisions applied
+
+| # | Decision |
+|---|---|
+| D1 | Warehouse tables only; no `staging`/`audit` tables yet |
+| D2 | `fact_sales.batch_id` nullable, no foreign key yet |
+| D3 | No Unknown member in `dim_date` |
+| D4 / R3 | Derived measures as **STORED generated columns** with `ROUND(…, 4)` and a `NULLIF` guard: gross = sales ÷ (1 − discount); discount = gross − sales; cost = sales − profit |
+| D5 | Allowed-value CHECKs on segment, category, region, ship mode (plus `Unknown`) |
+| D6 | Unknown members seeded; `dim_date` populated (1,826 days) |
+| D7 | `init_db` extended; new `verify_schema` command |
+| D8 | Phase 2 "no tables" test replaced by a "6 / 0 / 0 tables per schema" test |
+| D9 | `updated_at` maintained by ETL SQL (no triggers) |
+| D10 | `iso_year` added next to `iso_week` (ISO 8601) |
+| D11 | No test-only reset script |
+| R1 | Product business key stays **UNIQUE (`product_id`, `product_name`)**: 32 IDs carry two distinct products with different list prices, sold concurrently |
+| R2 | `created_at` + `updated_at` on all six tables (fact `loaded_at` renamed to `created_at`) |
+| R4 (corrected) | `CHECK (key = -1 OR key > 0)` on the four non-date dimension keys; `CHECK (sales_key > 0)` on the fact; `dim_date.date_key` is not an identity |
+| R5 | Unknown values: `UNKNOWN` / `Unknown` / `00000` |
+| R6 | `data_model.md` and `etl_strategy.md` updated |
+
+### Deliverables
+
+| File | Status | Purpose |
+|---|---|---|
+| `sql/ddl/warehouse/01_dim_date.sql` … `05_dim_ship_mode.sql` | new | Dimension tables, constraints, comments |
+| `sql/ddl/warehouse/06_fact_sales.sql` | new | Fact table, 6 FKs, 6 checks, 3 generated measures, 7 indexes |
+| `sql/ddl/warehouse/07_seed_unknown_members.sql` | new | Key `-1` members (the only use of `OVERRIDING SYSTEM VALUE`) |
+| `sql/ddl/warehouse/08_populate_dim_date.sql` | new | 1,826 dates with ISO year/week |
+| `src/database/schema_spec.py` | new | Expected structure (single source of truth) |
+| `src/database/verify_schema.py` | new | Read-only schema verification CLI (exit codes 0–4) |
+| `src/database/init_db.py` | modified | Applies warehouse DDL after schemas; `--test`, `--schemas-only` options |
+| `tests/unit/test_warehouse_ddl.py` | new | 33 tests: DDL rules, order, R4, formulas, init_db orchestration |
+| `tests/unit/test_verify_schema.py` | new | 27 tests: spec consistency, comparison logic, CLI |
+| `tests/integration/test_warehouse_schema.py` | new | 61 tests: structure, rerun, dim_date, ISO, keys, generated measures, constraints |
+| `tests/integration/conftest.py` | modified | `rollback_conn` fixture (all row-level work rolled back) |
+| `tests/integration/test_database_integration.py` | modified | D8 table-count test replacement |
+| Docs | modified | `data_model.md`, `etl_strategy.md`, `architecture.md`, `environment_setup.md`, `business_requirements.md`, `README.md`, this file |
+
+### Database objects (in `warehouse`)
+
+| Object | Count |
+|---|---|
+| Tables | 6 (`dim_date`, `dim_customer`, `dim_product`, `dim_location`, `dim_ship_mode`, `fact_sales`) |
+| Primary keys / unique keys / checks | 6 / 6 / 25 (37 total) |
+| Foreign keys | 6 (all on `fact_sales`) |
+| Indexes | 19 (12 from PK/UK + 7 secondary on `fact_sales`) |
+| Seed rows | `dim_date` 1,826; one `-1` member in each of the 4 non-date dimensions; `fact_sales` 0 |
+
+### Cloud verification (Claude, PostgreSQL 16.16, Python 3.13.18)
+
+| Check | Result |
+|---|---|
+| psql: all setup + DDL scripts on a brand-new database, ×2, then a 3rd run on the Python-built test DB | ✅ exit 0 every time |
+| `init_db --test` upgrading the existing Phase 2 test database | ✅ |
+| `init_db` on the cloud main `sales_warehouse` | ✅ |
+| `verify_schema` (fresh DB, test DB, main DB) | ✅ PASSED: 6 tables, 37 constraints, 6 FKs, 7 secondary indexes |
+| `pytest` full suite on `sales_warehouse_test` | ✅ **173 passed, 0 failed, 0 skipped**, run 1 and run 2 |
+| `pytest` full suite on a database that did not exist before the run | ✅ **173 passed** (one test-isolation bug was found by this run and fixed first; see issues) |
+| `pytest` without a test DB | ✅ 101 passed, 72 skipped |
+| `pytest -m "not integration"` | ✅ 101 passed, 72 deselected |
+| Safety guard with `TEST_DB_NAME=sales_warehouse` | ✅ refused (exit 2) |
+| Data left behind by tests | ✅ none: test DB holds only seed rows |
+| `check_connection` (Phase 2 regression) | ✅ PASSED |
+| Lint (ruff E/F/W/I/B/UP) | ✅ clean |
+
+### Issues found and resolved
+
+| Issue | Resolution |
+|---|---|
+| A unit test for `init_db --test` didn't clear `TEST_DB_*` environment variables, so it failed when the test DB had a different name (real environment variables correctly override `.env`) | Test now clears those variables; re-verified on a brand-new DB and the standard test DB |
+
+### Limitations
+
+- Verified on PostgreSQL 16 only. Your PostgreSQL 17.12 run is pending. No feature used is version-specific beyond PostgreSQL 12 (stored generated columns).
+- `CREATE TABLE IF NOT EXISTS` does not alter an existing table with a different definition; `verify_schema` detects this.
+- The FK from `fact_sales.batch_id` to `audit.batch_log` is deferred to the ETL phase (D2).
+
+### Local Windows verification (you)
+
+| Step | Status |
+|---|---|
+| Unit tests, integration tests on `sales_warehouse_test`, `init_db` + `verify_schema` on `sales_warehouse` | ⏸️ pending |
 
 ---
 
@@ -230,3 +321,4 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | 2026-12-24 | 2 | Config, connection module, setup SQL, init and check CLIs, 52 tests, environment_setup.md; `etl`→`audit`, `PG*`→`DB_*` renames across docs. Cloud-verified; local pending |
 | 2026-12-24 | 2 | Cloud implementation approved. Step 0 expanded into a read-only Docker/PostgreSQL 17 discovery checklist |
 | 2026-12-24 | 2 | **Phase 2 completed.** Local Windows 11 verification reported (Python 3.13.5, PostgreSQL 17.12 in Docker `sales-warehouse-db`, all tests and connection check passed; Git commit `4bd43b9`). Documentation only; no code or database changes |
+| 2026-12-24 | 3 | Phase 3 implemented: warehouse DDL (8 scripts), `schema_spec`, `verify_schema`, `init_db` extension, 121 new tests (173 total); docs updated. Cloud-verified (173/173 ×2); local pending |
