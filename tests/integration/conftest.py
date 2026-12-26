@@ -6,12 +6,18 @@ Safety rules:
   other user database) can never be targeted by mistake.
 * Tests only create the database, schemas and tables if missing. They never
   drop anything, and row-level tests run inside transactions that are rolled back.
+* Phase 4 extraction tests must commit. Every batch they create is recorded the
+  moment its RUNNING row is committed (``on_batch_created``), and removed at the
+  end of the session by tests/integration/cleanup.py, behind three guards.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+import warnings
+from collections.abc import Callable, Iterator
+from decimal import Decimal
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -20,6 +26,8 @@ from dotenv import load_dotenv
 from src.database.config import DEFAULT_ENV_FILE, TEST_PREFIX, DatabaseConfig, load_database_config
 from src.database.connection import get_connection
 from src.database.init_db import initialise_database
+from src.etl.extract_stage import ExtractResult, run_extract
+from tests.integration.cleanup import cleanup_batches
 
 pytestmark = pytest.mark.integration
 
@@ -61,3 +69,45 @@ def rollback_conn(initialised_test_db: DatabaseConfig) -> Iterator[psycopg.Conne
     finally:
         conn.rollback()
         conn.close()
+
+
+@pytest.fixture(scope="session")
+def batch_registry(initialised_test_db: DatabaseConfig) -> Iterator[list[int]]:
+    """Batch ids created by this test session; cleaned up (guarded) at session end."""
+    main_db_name = os.environ.get("DB_NAME", "").strip() or None
+    with get_connection(initialised_test_db, autocommit=True) as conn:
+        session_start = conn.execute("SELECT now()").fetchone()[0]
+    registry: list[int] = []
+    yield registry
+    with get_connection(initialised_test_db, autocommit=True) as conn:
+        cleanup_batches(conn, registry, configured_name=initialised_test_db.dbname, main_db_name=main_db_name)
+        leaked = [
+            row[0]
+            for row in conn.execute(
+                "SELECT batch_id FROM audit.batch_log WHERE started_at >= %s AND NOT (batch_id = ANY(%s))",
+                (session_start, registry),
+            )
+        ]
+    if leaked:
+        warnings.warn(f"Unrecorded batches from this test session (left untouched): {leaked}", stacklevel=2)
+
+
+@pytest.fixture
+def extract(initialised_test_db: DatabaseConfig, batch_registry: list[int]) -> Callable[..., ExtractResult]:
+    """Run an extraction against the test database, recording every batch it creates.
+
+    Defaults to ``force=True`` so identical synthetic files never trigger SKIPPED
+    unless a test asks for it.
+    """
+
+    def _run(path: Path, *, force: bool = True, max_reject_pct: Decimal | int = 5, **kwargs) -> ExtractResult:
+        return run_extract(
+            initialised_test_db,
+            path,
+            force=force,
+            max_reject_pct=Decimal(max_reject_pct),
+            on_batch_created=batch_registry.append,
+            **kwargs,
+        )
+
+    return _run

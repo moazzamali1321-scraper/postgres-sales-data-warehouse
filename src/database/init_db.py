@@ -6,6 +6,9 @@ Python equivalent of running, in order:
 2. ``sql/setup/02_create_schemas.sql``   (staging, warehouse, audit)
 3. ``sql/ddl/warehouse/NN_*.sql``        (Phase 3: dimension and fact tables,
    Unknown members, date dimension), in file-name order
+4. ``ETL_DDL_SCRIPTS``                    (Phase 4: audit and staging tables), in
+   the explicit order below, because ``audit.rejected_rows`` references
+   ``staging.stg_sales_raw``, which references ``audit.batch_log``
 
 for machines without ``psql`` (psycopg's binary package does not include it).
 Every script is safe to re-run; nothing is ever dropped.
@@ -44,6 +47,20 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_SCRIPT = PROJECT_ROOT / "sql" / "setup" / "02_create_schemas.sql"
 WAREHOUSE_DDL_DIR = PROJECT_ROOT / "sql" / "ddl" / "warehouse"
+
+# Phase 4: explicit order (decision V4). A unit test checks this list covers
+# every file in sql/ddl/audit and sql/ddl/staging.
+ETL_DDL_SCRIPTS: tuple[Path, ...] = tuple(
+    PROJECT_ROOT / "sql" / "ddl" / relative
+    for relative in (
+        "audit/01_batch_log.sql",
+        "staging/01_stg_sales_raw.sql",
+        "staging/02_v_stg_sales_raw_fields.sql",
+        "staging/03_stg_sales_clean.sql",
+        "audit/02_rejected_rows.sql",
+        "audit/03_dq_results.sql",
+    )
+)
 
 
 def warehouse_ddl_scripts() -> list[Path]:
@@ -96,6 +113,7 @@ def initialise_database(
     *,
     create_database: bool = True,
     include_warehouse: bool = True,
+    include_etl: bool = True,
 ) -> None:
     """Create the database (optional), the schemas and (optionally) the star schema.
 
@@ -103,6 +121,7 @@ def initialise_database(
         config: Target database settings.
         create_database: Create ``config.dbname`` first if it does not exist.
         include_warehouse: Also apply the Phase 3 warehouse DDL scripts.
+        include_etl: Also apply the Phase 4 audit and staging DDL scripts.
 
     Raises:
         FileNotFoundError: If ``include_warehouse`` is set but no DDL scripts exist.
@@ -115,6 +134,9 @@ def initialise_database(
         if not scripts:
             raise FileNotFoundError(f"No warehouse DDL scripts found in {WAREHOUSE_DDL_DIR}")
         for script in scripts:
+            apply_sql_script(config, script)
+    if include_etl:
+        for script in ETL_DDL_SCRIPTS:
             apply_sql_script(config, script)
 
 
@@ -132,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--schemas-only",
         action="store_true",
-        help="Create schemas only, without the warehouse tables (Phase 2 behaviour)",
+        help="Create schemas only, without warehouse, audit or staging tables (Phase 2 behaviour)",
     )
     parser.add_argument("--test", action="store_true", help="Target the test database (TEST_DB_* settings)")
     args = parser.parse_args(argv)
@@ -145,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
             config,
             create_database=not args.skip_create_database,
             include_warehouse=not args.schemas_only,
+            include_etl=not args.schemas_only,
         )
     except ConfigurationError as exc:
         configure_logging("INFO")  # LOG_LEVEL itself may be the invalid setting

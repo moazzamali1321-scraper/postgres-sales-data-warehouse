@@ -2,7 +2,7 @@
 
 **Project:** PostgreSQL Sales Data Warehouse
 **Location:** `D:\postgres-sales-data-warehouse`
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-26
 
 ---
 
@@ -12,14 +12,164 @@
 |---|---|---|---|---|
 | 1 | Project Understanding & Requirements | ✅ **Completed and approved** (2026-12-24) | Documentation checks only | Not applicable: no runnable code |
 | 2 | Environment & Database Setup | ✅ **Completed**: cloud verified and locally verified (2026-12-24) | ✅ 52/52 pytest passed (×2 runs) + CLI checks (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you): 41 unit + all integration tests passed, connection check passed (PostgreSQL 17.12 in Docker) |
-| 3 | Data Warehouse Design & Schema Implementation | 🟡 **Implemented and cloud-verified** (2026-12-24) · ⏸️ local pending | ✅ 173/173 pytest passed (×2 runs, plus 173/173 on a brand-new database) + `verify_schema` PASSED (PostgreSQL 16.16) | ⏸️ **Not run yet.** Commands in the Phase 3 section below |
-| 4+ | Defined by future phase prompts | ⏸️ Not started | – | – |
+| 3 | Data Warehouse Design & Schema Implementation | ✅ **Completed and locally verified** — commit `97dc117` | ✅ 173/173 pytest passed (×2 runs, plus 173/173 on a brand-new database) + `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you), commit `97dc117` |
+| 4 | Data Extraction & Staging | ✅ **Completed: cloud verified and locally verified** (2026-12-26) | ✅ 373/373 pytest passed (×2 runs) before the audit fixes; **389/389** after them + real-file extraction, `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you, PostgreSQL 17.12): `init_db` + `verify_schema` PASSED on the test and main databases; real CSV extraction `SUCCESS` (9,994 read / staged / valid, 0 rejected); identical re-run `SKIPPED`. After the audit fixes: `init_db --test` + `verify_schema --test` PASSED and the full pytest suite **389 passed** on `sales_warehouse_test` |
+| 5+ | Defined by future phase prompts | ⏸️ Not started | – | – |
 
 > **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" = run by you on the Windows 11 PC and reported back. Claude cannot execute commands on that machine, so local results are recorded **as you reported them**.
 
 ---
 
-## Phase 3 – Data Warehouse Design & Schema Implementation 🟡 cloud verified · ⏸️ local pending
+## Phase 4 – Data Extraction & Staging ✅ cloud verified and locally verified (2026-12-26)
+
+**Objective:** Stage every record of the raw Sample Superstore CSV in PostgreSQL with its decoded field values unchanged (see *Raw staging* below for exactly what is and is not preserved), validate it, keep typed clean rows in staging, and record every batch, rejection and check result. **Nothing is loaded into the warehouse dimensions or `fact_sales`.** Implemented exactly as the approved plan v3.
+
+### Approved decisions applied (plan v3)
+
+| Area | Decision |
+|---|---|
+| Raw staging (P4-07) | Flexible JSONB staging: each record is a JSONB array of its decoded field values, in source order, with no trimming, padding or type conversion. Value-level only: the original bytes, quoting style and line endings are not kept in the table; the CSV file (SHA-256 in `batch_log`) remains the byte-level source of truth. `field_count` is an **integer STORED generated column** computed by PostgreSQL, so records with 20, 22, 0 or 40,000 fields are preserved and rejected by R01 |
+| Lifetime | Append-only staging **by convention**: no `TRUNCATE` or `DELETE` anywhere in production SQL or Python. Not enforced by the database (the ETL role owns the tables); see the audit fixes below |
+| Clean staging | Typed `staging.stg_sales_clean`, sized like the warehouse, fed from a trimmed view with parse functions that never raise |
+| Audit | `audit.batch_log`, `audit.rejected_rows`, `audit.dq_results` |
+| Checks | F01–F07 blocking file checks · R01–R13 row rules · B01–B04 blocking batch reconciliation · W01–W05 warnings · I01–I04 info (33 results per completed batch) |
+| Duplicates (V1, V2) | Rule R12: occurrences are grouped by the trimmed whole-number Row ID (V2: `7`, ` 7` and `007` are one Row ID), counting valid, invalid and malformed records whose first field parses (V1). Only the occurrence with the highest `source_record_no` (latest in the file) can become clean; every earlier one gets R12. If that latest occurrence is itself invalid, the Row ID has no clean row |
+| B04 | Exact numeric reconciliation inside PostgreSQL: sales and profit as `numeric`, quantity as `bigint`, distinct Order IDs compared in both directions, over the same valid records |
+| Concurrency and re-runs | Advisory lock per source (exit 5); identical file → `SKIPPED`; `--force` reloads as a new batch |
+| Transactions | `RUNNING` committed first on a control connection; one work transaction for COPY + rules + clean load + checks + `SUCCESS`; on failure: rollback, then `FAILED` + results written separately |
+| Test cleanup (P4-09) | Test-only (`tests/integration/cleanup.py`), three guards (name ends `_test`, not `DB_NAME`, live `current_database()` ends `_test`), only batch IDs registered by the current session through `on_batch_created(batch_id)`, called right after the `RUNNING` record is committed |
+| Existing tests (P4-10) | Phase 3 table-count test now expects staging 2 / warehouse 6 / audit 3; `init_db` and `verify_schema` unit tests updated |
+| PostgreSQL version (V5) | Minimum **15** (`UNIQUE NULLS NOT DISTINCT`); cloud 16.16 and local 17.12 qualify |
+
+### Deliverables
+
+| File | Status | Purpose |
+|---|---|---|
+| `sql/ddl/audit/01_batch_log.sql`, `02_rejected_rows.sql`, `03_dq_results.sql` | new | Audit tables |
+| `sql/ddl/staging/01_stg_sales_raw.sql`, `02_v_stg_sales_raw_fields.sql`, `03_stg_sales_clean.sql` | new | Raw staging, typed view + 3 parse functions, clean staging |
+| `sql/transform/01–04_*.sql` | new | R01; R02–R11 + R13; R12; clean load (all insert-only) |
+| `sql/quality/*.sql` (13 files) | new | B01–B04, W01–W05, I01–I04 (read-only) |
+| `src/etl/` (`source_spec`, `source_file`, `batch_log`, `staging_loader`, `validation`, `extract_stage`) | new | Extraction pipeline and CLI (`python -m src.etl.extract_stage`) |
+| `src/database/init_db.py` | modified | Applies the 6 ETL DDL scripts in an explicit order; `include_etl`; `--schemas-only` skips them |
+| `src/database/schema_spec.py`, `verify_schema.py` | modified | ETL object spec; `verify_etl` (tables, constraints, FKs, indexes, view, functions) |
+| `tests/csv_factory.py` | new | Synthetic CSV builder |
+| `tests/integration/cleanup.py`, `conftest.py` | new / modified | Guarded test-only cleanup; session batch registry; `extract` fixture |
+| `tests/integration/test_extract_stage.py` | new | 33 integration tests |
+| `tests/unit/test_source_file.py`, `test_etl_sql_rules.py`, `test_extract_cli.py` | new | 32 + 79 + 32 unit tests |
+| `tests/unit/test_warehouse_ddl.py`, `test_verify_schema.py`, `tests/integration/test_database_integration.py` | modified | P4-10 updates |
+| `pytest.ini`, `.gitignore`, `.env.example` | modified | `--basetemp=.pytest_tmp` (temp files stay on D), `.pytest_tmp/` ignored, `ETL_MAX_REJECT_PCT=5` |
+| Docs | modified | `etl_strategy.md`, `architecture.md`, `data_model.md`, `environment_setup.md`, `README.md`, this file |
+
+### Database objects added
+
+| Schema | Objects |
+|---|---|
+| `audit` | `batch_log`, `rejected_rows`, `dq_results` |
+| `staging` | `stg_sales_raw`, `stg_sales_clean`, view `v_stg_sales_raw_fields`, functions `try_parse_int`, `try_parse_decimal4`, `try_parse_mdy_date` |
+| Totals (checked by `verify_schema`) | 5 tables, 33 primary/unique/check constraints, 4 foreign keys, 1 view, 3 functions |
+| `warehouse` | **Unchanged** (no new objects, no FK from staging/audit into it) |
+
+### Cloud verification (Claude, PostgreSQL 16.16, Python 3.13.18)
+
+| Check | Result |
+|---|---|
+| All Phase 4 DDL via psql on a brand-new database, ×2 | ✅ exit 0, 0 failures both times; `verify_schema` PASSED there |
+| `init_db --test` upgrading the Phase 3 test database | ✅ 6 ETL scripts applied |
+| `verify_schema --test` | ✅ warehouse PASSED + ETL objects PASSED |
+| `pytest` full suite on `sales_warehouse_test` | ✅ **373 passed, 0 failed, 0 skipped**, run 1 and run 2 |
+| `pytest -m "not integration"` | ✅ 268 passed, 105 deselected |
+| `pytest` without a test DB | ✅ 269 passed, 104 skipped |
+| Batches left behind by the test session | ✅ none: cleanup removed every registered batch; no unregistered batches |
+| `extract_stage --dry-run` on the real file | ✅ exit 0, F01–F07 PASS, 9,994 records |
+| Lint (ruff E/F/W/I/B/UP, line length 120) | ✅ clean |
+| Raw CSV SHA-256 after all runs | ✅ unchanged `58fb59c6…6c4b7a97` |
+
+**Real Sample Superstore extraction (cloud test database):** batch `SUCCESS`, exit 0, about 3 seconds.
+
+| Measure | Result |
+|---|---|
+| Read / staged / valid / rejected | 9,994 / 9,994 / 9,994 / 0 |
+| Every `raw_record` vs Python's own CSV parse | ✅ identical for all 9,994 records |
+| F01–F07, R01–R13 | ✅ all PASS (0 affected) |
+| B01 records read = staged | ✅ PASS |
+| B02 valid/rejected partition | ✅ PASS |
+| B03 reject threshold (5%) | ✅ PASS (0%) |
+| B04 exact totals (clean = raw) | ✅ PASS: sales **2,297,200.8603**, profit **286,397.0217**, quantity **37,873**, distinct orders **5,009 / 5,009**, 0 Order IDs only on either side |
+| Warnings | W01 = 1 group: Row IDs 3406/3407 (source issue **DQ-06**; approved: both loaded, warning only), W02 = 32 Product IDs with two names, W03–W05 = 0 |
+| Info | I01 = 438 postal codes padded, I02 = 7, I03 = 16 values trimmed, I04 = 9,994 |
+| Re-run with the identical file | ✅ `SKIPPED`, exit 0, nothing staged |
+| `--force` re-run | ✅ new `SUCCESS` batch; the earlier batch untouched |
+| Warehouse tables | ✅ unchanged: `fact_sales` 0 rows, dimensions hold only seed rows |
+
+**Failure paths covered by integration tests:** every F check (missing file, checksum mismatch, undefined byte, wrong header, header only, NUL, broken quoting); B01 broken on purpose; B03 at exactly 5% (passes) and 6% (fails); B04 with zero valid rows; a crash after COPY (everything rolled back, batch `FAILED`); a concurrent run (exit 5, nothing written); an abandoned `RUNNING` batch; every row rule; 8 duplicate scenarios; cleanup removing only recorded batches.
+
+### Issues found and resolved
+
+| Issue | Resolution |
+|---|---|
+| `ETL_MAX_REJECT_PCT=NaN` (or `Infinity`) crashed with a Python `InvalidOperation` instead of a configuration error | Now rejected with a clear configuration error (exit 1); covered by tests |
+| Test-only corrections while writing the suite (a synthetic-file helper argument clash; an assumption about postal codes: 11 source rows already read `05408`, so 449 clean codes start with `0`, of which exactly the 438 padded ones came from 4-digit values) | Tests corrected; the pipeline was right |
+
+### Audit fixes (2026-12-26, approved items M1, M2, M3, M4, L4)
+
+A read-only audit found no critical defects. These approved fixes were then applied (cloud-tested and locally verified on the test database; not yet committed):
+
+| Item | Change |
+|---|---|
+| M1 – exit codes and error handling (`src/etl/extract_stage.py`) | Unexpected runtime or database errors now return exit code **4** everywhere, including before a batch exists (e.g. audit tables missing), instead of a traceback with exit code 1. Messages have the password removed; the full traceback is logged at DEBUG level only. Once a batch exists, any later unexpected error marks it `FAILED` (separate write, as before). Recording a failure never raises: if it fails too, both errors are kept in the result and log, and the next run marks the batch abandoned. A failure while releasing the lock no longer masks the real error. Errors after commit (summary logging) cannot turn a committed `SUCCESS` into a failure |
+| M2 – safe status transitions (`src/etl/batch_log.py`) | `finish_batch` only updates a batch that is still `RUNNING` and returns whether exactly one row changed. `SUCCESS` is set before commit; if the batch is no longer `RUNNING` (another run declared it abandoned after a lost lock), the work transaction rolls back and the run reports `FAILED` (exit 4). `FAILED`/`SKIPPED` writes use the same condition. **No transaction-level advisory lock was added:** the conditional UPDATE takes the batch row lock, so of two competing writers exactly one sees `RUNNING`, in either order |
+| M3 – tests | New `tests/integration/test_extract_failures.py` (11 tests): B02 and B04 failures (FAILED, everything rolled back, all 33 results recorded), W03/W04/W05 positive cases (exact counts, batch still `SUCCESS`), unexpected errors after batch creation, failed failure-recording, post-commit logging error, `finish_batch` transitions, and the lock-loss race. 5 new unit tests in `tests/unit/test_extract_cli.py` (exit 4, password hidden, traceback at DEBUG, lock-release failure). The 6 M1/M2 regression tests were also run against the pre-fix code, where all 6 failed |
+| M4 – documentation | Append-only is now described as a code convention that the database does not enforce (`etl_strategy.md`, `architecture.md`, `data_model.md`, `README.md`, this file) |
+| L4 – SQL comments | `sql/ddl/staging/01_stg_sales_raw.sql` and `sql/ddl/audit/02_rejected_rows.sql` now describe decoded field values and order, not original bytes, quoting or line endings. Comment-only; re-running `init_db` updates the stored comments |
+
+**Cloud verification of the fixes (PostgreSQL 16.16, `sales_warehouse_test` only):** unit 273 passed; new integration file 11 passed; full suite **389 passed, 0 failed, 0 skipped**; without a test database 274 passed, 115 skipped; `init_db --test` ×2 and `verify_schema --test` PASSED; lint clean; no batches left behind.
+
+**Local verification of the fixes (run and reported by you, 2026-12-26):** Windows 11, Python 3.13.5, test database `sales_warehouse_test` only.
+
+| Command | Result |
+|---|---|
+| `python -m src.database.init_db --test` | ✅ PASSED |
+| `python -m src.database.verify_schema --test` | ✅ PASSED |
+| `pytest -v` (full suite) | ✅ **389 passed** in 670.43 s (0:11:10) |
+| `git diff --check` | ✅ no whitespace errors (only the normal LF-to-CRLF warnings) |
+
+The main database (`sales_warehouse`) was **not** re-initialised after the fixes, so it still has the earlier wording of the two SQL comments changed by L4 (comment text only).
+
+### ✅ Resolved issue: raw CSV on the D drive was modified (found and resolved 2026-12-25)
+
+| Item | Detail |
+|---|---|
+| Finding | `data\raw\superstore_raw.csv` on D was re-saved at 2026-12-25 11:07 UTC (16:07 PKT): 2,287,795 bytes instead of 2,287,806, SHA-256 `5f273bb7…6cbfa57c` instead of `58fb59c6…6c4b7a97` |
+| Exact change | 11 cells only: Postal Code `05408` → `5408` (all other 209,863 data cells, the header, encoding and CRLF line endings were identical). This is the typical result of saving a CSV from Excel. Claude had never written to this file |
+| Effect (before the fix) | `extract_stage` would stop with **F02** (checksum mismatch, exit 3) by design |
+| Resolution (approved by you) | The Excel-modified file was first backed up as `data\raw\superstore_raw.EXCEL_MODIFIED_backup_2026-12-25.csv` (kept; git-ignored like the rest of `data\raw\` except `*.sha256`). The byte-identical verified original was then restored from the cloud copy. The `.sha256` sidecar was not modified |
+| Verification | Restored file read back from D: SHA-256 `58fb59c63089e564d835e4aabe19d371757de1137a5bf1888243ae386c4b7a97` = sidecar (exact match, `sha256sum -c` OK); 2,287,806 bytes; 9,994 data records + header, all 21 fields; Windows-1252, CRLF, no BOM. Your local extraction then passed F02 and succeeded |
+
+### Limitations
+
+- The first local Phase 4 verification (database commands and the real-file extraction, PostgreSQL 17.12) did not include the full pytest suite. The full suite (389 tests, including the audit-fix tests) was then run locally after the audit fixes and passed (see *Audit fixes*). The main database was not re-initialised after the fixes.
+- The cloud test database still holds two batches from Claude's first manual end-to-end run (before the test suite existed). This is cloud only; your databases are unaffected.
+- Staging is append-only by code convention only; the ETL database role can still delete or change staging rows (no least-privilege role or blocking trigger yet). It grows with every `--force` run. There is no purge command (by decision); a retention policy can be added later.
+- Only the Superstore 21-column format is supported (`src/etl/source_spec.py`).
+- `rows_inserted/updated/unchanged` in `batch_log` stay NULL until the warehouse load exists; `fact_sales.batch_id` still has no FK (D2).
+- On Windows, a CSV held open by another program may not be readable (F01); close it without saving.
+
+### Local Windows verification (you, reported 2026-12-26)
+
+Windows 11, PostgreSQL 17.12 in Docker `sales-warehouse-db`, project `.venv`. Results as you reported them; Claude cannot run commands on your PC.
+
+| Step | Command | Status |
+|---|---|---|
+| 1 | `python -m src.database.init_db --test` | ✅ PASSED |
+| 2 | `python -m src.database.verify_schema --test` | ✅ PASSED |
+| 3 | `python -m src.database.init_db` then `python -m src.database.verify_schema` (main) | ✅ PASSED |
+| 4 | `python -m src.etl.extract_stage` (main) | ✅ `SUCCESS`: 9,994 read, 9,994 staged, 9,994 valid, 0 rejected |
+| 5 | `python -m src.etl.extract_stage` again (identical file) | ✅ `SKIPPED` |
+| 6 | `pytest -v` (full suite) | ➖ Not run in this first local verification (the suite then had 373 tests). ✅ Run later, after the audit fixes: **389 passed** (see *Audit fixes*) |
+
+---
+
+## Phase 3 – Data Warehouse Design & Schema Implementation ✅ Completed and locally verified — commit `97dc117`
 
 **Objective:** Implement the approved star schema in the `warehouse` schema (5 dimensions + `fact_sales`), with keys, constraints, indexes, Unknown members and the date dimension. No source data, staging logic or ETL.
 
@@ -97,15 +247,16 @@
 
 ### Limitations
 
-- Verified on PostgreSQL 16 only. Your PostgreSQL 17.12 run is pending. No feature used is version-specific beyond PostgreSQL 12 (stored generated columns).
+- Cloud verification used PostgreSQL 16; your local run on PostgreSQL 17.12 passed (commit `97dc117`). No feature used is version-specific beyond PostgreSQL 12 (stored generated columns).
 - `CREATE TABLE IF NOT EXISTS` does not alter an existing table with a different definition; `verify_schema` detects this.
-- The FK from `fact_sales.batch_id` to `audit.batch_log` is deferred to the ETL phase (D2).
+- The FK from `fact_sales.batch_id` to `audit.batch_log` is deferred to the warehouse-load phase (D2). (`audit.batch_log` now exists since Phase 4.)
 
 ### Local Windows verification (you)
 
 | Step | Status |
 |---|---|
-| Unit tests, integration tests on `sales_warehouse_test`, `init_db` + `verify_schema` on `sales_warehouse` | ⏸️ pending |
+| Unit tests, integration tests on `sales_warehouse_test`, `init_db` + `verify_schema` on `sales_warehouse` | ✅ **passed** (run and reported by you; PostgreSQL 17.12 in Docker `sales-warehouse-db`, Python 3.13.5) |
+| Git | ✅ committed locally as `97dc117` ("feat: implement PostgreSQL sales warehouse star schema"); working tree clean |
 
 ---
 
@@ -270,7 +421,7 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | A-02 | **Dataset:** Sample Superstore (21 columns, 9,994 lines, 2014–2017), SHA-256 `58fb59c6…6c4b7a97` |
 | A-03 | **Dataset file:** the cloud-verified copy is saved in `data\raw\` and kept out of Git; source, checksum, encoding, licensing and acquisition are documented in `docs/source_data.md` |
 | A-04 | **Dependencies:** `psycopg[binary]` and `python-dotenv` added (alongside pandas and pytest) in `requirements.txt` |
-| A-05 | **DQ-06 duplicates:** Row IDs 3406 and 3407 are **both loaded** and flagged with a DQ warning; neither is deleted |
+| A-05 | **DQ-06 duplicates:** Row IDs 3406 and 3407 are **both loaded** and flagged with a DQ warning; neither is deleted (recorded as rule R-06 in `docs/etl_strategy.md`; implemented in Phase 4 as check W01) |
 
 ### Project rules (approved)
 
@@ -322,3 +473,9 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | 2026-12-24 | 2 | Cloud implementation approved. Step 0 expanded into a read-only Docker/PostgreSQL 17 discovery checklist |
 | 2026-12-24 | 2 | **Phase 2 completed.** Local Windows 11 verification reported (Python 3.13.5, PostgreSQL 17.12 in Docker `sales-warehouse-db`, all tests and connection check passed; Git commit `4bd43b9`). Documentation only; no code or database changes |
 | 2026-12-24 | 3 | Phase 3 implemented: warehouse DDL (8 scripts), `schema_spec`, `verify_schema`, `init_db` extension, 121 new tests (173 total); docs updated. Cloud-verified (173/173 ×2); local pending |
+| 2026-12-25 | 3 | **Phase 3 completed and locally verified** on Windows 11 (reported by you), commit `97dc117` |
+| 2026-12-25 | 4 | Phase 4 implemented (plan v3): audit and staging DDL (6 scripts), transform (4) and quality (13) SQL, `src/etl/` pipeline and CLI, `verify_etl`, guarded test-only cleanup, 200 new tests (373 total); docs updated. Cloud-verified (373/373 ×2, real file exact reconciliation); local pending |
+| 2026-12-25 | 4 | Raw CSV on D found modified by an Excel save (11 postal codes); backed up and the verified original restored (SHA-256 matches the sidecar), with your approval |
+| 2026-12-26 | 4 | **Phase 4 locally verified** on Windows 11 / PostgreSQL 17.12 (reported by you): `init_db` + `verify_schema` PASSED (test and main), real CSV extraction SUCCESS (9,994 valid, 0 rejected), identical re-run SKIPPED; full pytest suite not re-run locally. Documentation corrected (W01 → DQ-06 reference, raw-staging wording, R12/T-10 wording). No code, SQL, test or configuration changes |
+| 2026-12-26 | 4 | Read-only implementation audit: no critical defects; M1–M4 and L4 approved and fixed (exit-code handling, conditional batch finalisation, 16 new tests, append-only and SQL-comment wording). Cloud: 389/389 passed |
+| 2026-12-26 | 4 | Post-fix review approved with minor recommendations. **Audit fixes locally verified** (reported by you): `init_db --test` + `verify_schema --test` PASSED, `pytest -v` 389 passed in 670.43 s, `git diff --check` clean. Test counts in the docs updated to 389. Not yet committed |

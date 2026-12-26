@@ -56,9 +56,10 @@ def test_initialisation_is_rerunnable(initialised_test_db):
         assert find_schemas(conn, REQUIRED_SCHEMAS) == sorted(REQUIRED_SCHEMAS)
 
 
-def test_tables_per_schema_after_phase_3(initialised_test_db):
-    """Replaces the Phase 2 'no tables' test (decision D8): Phase 3 creates exactly
-    the six star-schema tables in warehouse, and nothing in staging or audit yet."""
+def test_tables_per_schema_after_phase_4(initialised_test_db):
+    """Phase 3 created the six star-schema tables in warehouse; Phase 4 (P4-10) adds
+    two staging tables (raw, clean) and three audit tables (batch_log,
+    rejected_rows, dq_results)."""
     with database_connection(initialised_test_db) as conn:
         rows = dict(
             conn.execute(
@@ -68,7 +69,7 @@ def test_tables_per_schema_after_phase_3(initialised_test_db):
                 (list(REQUIRED_SCHEMAS),),
             ).fetchall()
         )
-    assert rows == {"staging": 0, "warehouse": 6, "audit": 0}
+    assert rows == {"staging": 2, "warehouse": 6, "audit": 3}
 
 
 def test_run_checks_reports_success(initialised_test_db):

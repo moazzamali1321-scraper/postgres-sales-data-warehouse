@@ -1,6 +1,6 @@
 # Data Model – Star Schema
 
-**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24).
+**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25).
 **Target schema:** `warehouse` (PostgreSQL)
 **DDL:** [`sql/ddl/warehouse/`](../sql/ddl/warehouse/) · **Machine-readable spec:** [`src/database/schema_spec.py`](../src/database/schema_spec.py) · **Check:** `python -m src.database.verify_schema`
 
@@ -320,9 +320,69 @@ Every business requirement is answerable from this model. A unit test checks tha
 
 ---
 
-## 8. Supporting Schemas (outside the star)
+## 8. Supporting Schemas (outside the star) – implemented in Phase 4
 
-| Schema | Tables | Status |
+Created by `python -m src.database.init_db` (scripts `sql/ddl/audit/` and `sql/ddl/staging/`, applied in an explicit order after the warehouse DDL) and checked by `verify_schema`. **No staging or audit table has a foreign key into `warehouse`**, and nothing in Phase 4 writes to the star schema.
+
+```mermaid
+erDiagram
+    BATCH_LOG ||--o{ STG_SALES_RAW : "batch_id"
+    STG_SALES_RAW ||--o| STG_SALES_CLEAN : "batch_id, source_record_no"
+    STG_SALES_RAW ||--o{ REJECTED_ROWS : "batch_id, source_record_no"
+    BATCH_LOG ||--o{ DQ_RESULTS : "batch_id"
+```
+
+### 8.1 `audit.batch_log`: one row per extraction run
+
+| Column | Type | Notes |
 |---|---|---|
-| `staging` | `stg_sales_raw`, `stg_sales_clean` | Planned for the ETL phase ([etl_strategy.md](etl_strategy.md)) |
-| `audit` | `batch_log`, `watermark`, `rejected_rows`, `dq_results` | Planned for the ETL phase. `fact_sales.batch_id` gets its FK then |
+| `batch_id` | bigint identity | PK, `> 0` |
+| `source_name`, `source_file` | varchar | `superstore`; path relative to the project when inside it |
+| `file_sha256` | char(64), nullable | lower-case hex (CHECK); NULL only when the file could not be read (F01) |
+| `file_size_bytes` | bigint, nullable | |
+| `source_header` | jsonb, nullable | header as found (also stored when F04 fails) |
+| `status` | varchar | `RUNNING` / `SUCCESS` / `FAILED` / `SKIPPED` (CHECK); `finished_at` required unless RUNNING. Only a `RUNNING` batch can be finalised (the code updates `WHERE status = 'RUNNING'`) |
+| `rows_read`, `rows_staged`, `rows_valid`, `rows_rejected` | integer, nullable | `>= 0` |
+| `rows_inserted`, `rows_updated`, `rows_unchanged` | integer, nullable | reserved for the warehouse load (always NULL in Phase 4) |
+| `error_message` | text | at most 2,000 characters, password-scrubbed |
+| `started_at`, `finished_at`, `updated_at` | timestamptz | |
+
+Index `ix_batch_log_sha256_status` supports the "identical file already loaded" lookup.
+
+### 8.2 `staging.stg_sales_raw`: every record, with its decoded field values (append-only by convention)
+
+No project code deletes, truncates or updates these rows. This is not enforced by the database: the ETL role owns the table.
+
+| Column | Type | Notes |
+|---|---|---|
+| `batch_id` | bigint | FK → `audit.batch_log` |
+| `source_record_no` | integer | 1…n within the file; PK (`batch_id`, `source_record_no`) |
+| `source_line_no` | integer | line on which the record ends |
+| `raw_record` | jsonb | array of the decoded field values as strings, in source order, not trimmed or converted (CHECK: is an array). Value-level only: quoting, line endings and bytes are not kept; the CSV file (SHA-256 in `batch_log`) is the byte-level source of truth |
+| `field_count` | integer | **STORED generated**: `jsonb_array_length(raw_record)` |
+| `ingested_at` | timestamptz | |
+
+### 8.3 `staging.v_stg_sales_raw_fields` and parse functions
+
+View over `stg_sales_raw` with the 21 fields trimmed and named (`row_id` … `profit`), plus `row_id_int`, `order_date_parsed`, `ship_date_parsed`, `quantity_int`, `sales_num`, `discount_num`, `profit_num` and `postal_code_5`. The parse functions `staging.try_parse_int`, `try_parse_decimal4` and `try_parse_mdy_date` return NULL instead of raising.
+
+### 8.4 `staging.stg_sales_clean`: typed valid records
+
+One row per valid record. PK (`batch_id`, `source_row_id`), unique (`batch_id`, `source_record_no`), FK to the raw record. Columns and sizes mirror the warehouse (`order_id` varchar(20), `customer_name` varchar(100), `product_name` varchar(255), `postal_code` char(5), money as `numeric(12,4)`, `discount` `numeric(5,4)` …). CHECKs repeat the row rules (quantity > 0, sales > 0, 0 ≤ discount < 1, ship ≥ order date, 5-digit postal code, allowed segment/region/category/ship-mode values; `Unknown` is **not** allowed here).
+
+### 8.5 `audit.rejected_rows`: why a record was not loaded
+
+One row per (batch, record, rule, column): `rule_code` (`R01`–`R13`), `column_name` (NULL for whole-record rules), `raw_value` (the **untrimmed** original), `message`. Unique with `NULLS NOT DISTINCT` (PostgreSQL 15+), FK to the raw record.
+
+### 8.6 `audit.dq_results`: one row per check per batch
+
+`check_code` (`F01`…`I04`, unique per batch), `check_name`, `severity` (`BLOCKING`/`ROW`/`WARNING`/`INFO`), `status` (`PASS`/`FAIL`/`WARN`), `affected_count`, `details` (jsonb with examples and totals). The check catalogue is in [etl_strategy.md](etl_strategy.md) §9.1.
+
+### 8.7 Still planned
+
+| Object | Phase |
+|---|---|
+| `audit.watermark` | Warehouse load |
+| FK `fact_sales.batch_id` → `audit.batch_log` | Warehouse load (D2) |
+
+Object counts verified by `verify_schema`: 5 audit/staging tables, 33 primary/unique/check constraints, 4 foreign keys, 1 view, 3 functions.

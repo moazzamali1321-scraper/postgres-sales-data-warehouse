@@ -1,6 +1,6 @@
 # Warehouse Architecture
 
-**Phase:** 1 – Design only. Components below are **planned**; none are implemented yet.
+**Phase:** 1 – Design, updated through Phase 4. Components marked as implemented exist and are verified in the cloud and locally (environment, database setup, star schema, extraction and staging); everything else, such as the warehouse load, is **planned**.
 
 ---
 
@@ -15,7 +15,7 @@ flowchart LR
     end
 
     subgraph STG["2. Staging layer — schema: staging"]
-        SR["stg_sales_raw<br/>all TEXT, as received"]
+        SR["stg_sales_raw<br/>JSONB records,<br/>decoded field values"]
     end
 
     subgraph TRN["3. Transformation layer — SQL in staging"]
@@ -67,21 +67,22 @@ flowchart LR
 
 | Item | Detail |
 |---|---|
-| Table | `staging.stg_sales_raw`: one TEXT column per source column, plus `batch_id`, `source_file`, `source_line_no`, `ingested_at` |
-| Responsibility | Land data quickly and losslessly. **No business logic, no type casting** |
-| Why all TEXT? | A malformed value (e.g. a bad date) cannot make the load fail; it is caught and quarantined by the next layer |
-| Load method | PostgreSQL `COPY` through psycopg, streamed from the file (no full DataFrame in memory) |
-| Lifetime | Transient: truncated before each batch. Batch history lives in `audit.batch_log` |
+| Table | `staging.stg_sales_raw` (**implemented in Phase 4**): each record as a JSONB array of strings (`raw_record`), with `batch_id`, `source_record_no`, `source_line_no`, a generated integer `field_count` and `ingested_at` |
+| Responsibility | Land every record quickly with its decoded field values unchanged. **No business logic, no trimming, no type casting** |
+| Why JSONB arrays? | Records with the wrong number of fields (20, 22, 0, 40,000…) and malformed values cannot make the load fail; they are kept with their field values and rejected by the next layer |
+| What is preserved | Value level, not byte level: every record, its field count and its decoded field values in order. Original quoting, doubled quotes, line endings and bytes are not kept in the table; the CSV file, identified by its SHA-256 in `audit.batch_log`, remains the byte-level source of truth |
+| Load method | PostgreSQL `COPY` through psycopg, streamed record by record from Python's strict `csv` reader (no DataFrame in memory) |
+| Lifetime | **Append-only by convention**: no project code truncates or deletes staging rows; every batch stays, keyed by `batch_id`. Not enforced by the database: the ETL role owns the tables and could still change or delete them. Batch history lives in `audit.batch_log` |
 
 ### Layer 3 – Transformation (SQL, `staging` schema)
 
 | Item | Detail |
 |---|---|
-| Table | `staging.stg_sales_clean`: typed and cleaned rows for the current batch |
-| Responsibility | Type casting, standardisation, derivations, validation, in-batch deduplication |
-| Key rules | Parse `M/D/YYYY` dates · zero-pad postal codes · trim text · cast numerics · derive gross sales, discount amount and cost |
-| Validation | Rows failing a blocking rule go to `audit.rejected_rows` with the rule name and the raw values |
-| Dedup | Keep one row per `source_row_id` within the batch (latest line wins) |
+| Table | `staging.stg_sales_clean` (**implemented in Phase 4**): typed, trimmed rows for each batch's valid records, read through the view `staging.v_stg_sales_raw_fields` |
+| Responsibility | Type casting, standardisation, validation, in-batch deduplication. (Derived measures are generated columns on `fact_sales`.) |
+| Key rules | Strict `M/D/YYYY` dates · zero-pad 4-digit postal codes · trim text · validated numeric casts |
+| Validation | Records failing a row rule (R01–R13) go to `audit.rejected_rows` with the rule, column and untrimmed raw value; batch checks (B01–B04) fail the whole batch |
+| Dedup | Rule R12: per trimmed whole-number Row ID, only the occurrence with the highest `source_record_no` can be clean (if it passes every rule); earlier occurrences are rejected with R12 and listed |
 
 ### Layer 4 – Data warehouse (`warehouse` schema)
 
@@ -105,10 +106,10 @@ flowchart LR
 
 | Table | Purpose |
 |---|---|
-| `audit.batch_log` | One row per batch: file name, checksum, status (`RUNNING`/`SUCCESS`/`FAILED`/`SKIPPED`), row counts (read, staged, rejected, inserted, updated, unchanged), timings, error message |
-| `audit.watermark` | High-water mark per source: last successfully loaded `order_date` and batch ID |
-| `audit.rejected_rows` | Quarantined rows with the failed rule and the original values |
-| `audit.dq_results` | Result of every data quality check per batch (check name, severity, pass/fail, failing-row count) |
+| `audit.batch_log` ✅ Phase 4 | One row per batch: file name, checksum, header, status (`RUNNING`/`SUCCESS`/`FAILED`/`SKIPPED`), row counts (read, staged, valid, rejected; inserted/updated/unchanged reserved for the warehouse load), timings, error message |
+| `audit.watermark` | High-water mark per source: last successfully loaded `order_date` and batch ID (warehouse-load phase) |
+| `audit.rejected_rows` ✅ Phase 4 | Rejected records with the failed rule, column and original value |
+| `audit.dq_results` ✅ Phase 4 | Result of every data quality check per batch (code, name, severity, status, affected count, JSON details) |
 
 ---
 
@@ -143,24 +144,26 @@ Full details: [etl_strategy.md](etl_strategy.md).
 
 | Environment | Purpose | PostgreSQL | Status |
 |---|---|---|---|
-| **Cloud development** | Claude builds and runs automated tests during each phase | 16.16 (native Linux), `sales_warehouse` + `sales_warehouse_test`, non-superuser role | ✅ Phase 2 and Phase 3 verified by Claude |
-| **Local – Windows 11** | Your verification run and day-to-day use | **17.12 in Docker** (container `sales-warehouse-db`), `sales_warehouse` + `sales_warehouse_test`; Python 3.13.5 `.venv` on D | ✅ Phase 2 verified by you (2026-12-24) · ⏸️ Phase 3 local verification pending |
+| **Cloud development** | Claude builds and runs automated tests during each phase | 16.16 (native Linux), `sales_warehouse` + `sales_warehouse_test`, non-superuser role | ✅ Phases 2, 3 and 4 verified by Claude |
+| **Local – Windows 11** | Your verification run and day-to-day use | **17.12 in Docker** (container `sales-warehouse-db`), `sales_warehouse` + `sales_warehouse_test`; Python 3.13.5 `.venv` on D | ✅ Phases 2 and 3 verified by you (Phase 3: commit `97dc117`) · ✅ Phase 4 verified by you (2026-12-26): `init_db` + `verify_schema` passed on test and main, real CSV extraction succeeded (9,994 valid, 0 rejected), identical re-run skipped. After the audit fixes: `init_db --test` + `verify_schema --test` passed and the full pytest suite passed locally (389/389) |
 
 Both environments run the **same code**. Differences are isolated in configuration (`.env`): host, port, database name, user and password. Paths are built with `pathlib` so they work on both Windows and Linux. Setup steps: [environment_setup.md](environment_setup.md).
 
-### 4.1 Database layout (Phase 2 schemas + Phase 3 star schema)
+### 4.1 Database layout (Phase 2 schemas, Phase 3 star schema, Phase 4 staging and audit)
 
 | Object | Name | Purpose | Created in |
 |---|---|---|---|
 | Database | `sales_warehouse` (UTF-8) | The warehouse | Phase 2 |
-| Schema | `staging` | Raw source data as received and intermediate cleansing tables (no tables yet) | Phase 2 |
+| Schema | `staging` | Raw source records (decoded field values) and typed clean staging tables | Phase 2 |
 | Schema | `warehouse` | Star schema fact and dimension tables | Phase 2 |
-| Schema | `audit` | ETL control: batch tracking, watermarks, rejected rows, DQ results (no tables yet) | Phase 2 |
+| Schema | `audit` | ETL control: batch tracking, watermarks, rejected rows, DQ results | Phase 2 |
 | Tables | `warehouse.dim_date`, `dim_customer`, `dim_product`, `dim_location`, `dim_ship_mode`, `fact_sales` | Star schema ([data_model.md](data_model.md)) | Phase 3 |
 | Reference data | 1,826 `dim_date` rows; one Unknown member (key `-1`) in each non-date dimension | Seeded by DDL scripts 07–08 | Phase 3 |
+| Tables | `staging.stg_sales_raw`, `staging.stg_sales_clean`, `audit.batch_log`, `audit.rejected_rows`, `audit.dq_results` | Extraction and staging ([data_model.md](data_model.md) §8) | Phase 4 |
+| View, functions | `staging.v_stg_sales_raw_fields`; `staging.try_parse_int`, `try_parse_decimal4`, `try_parse_mdy_date` | Typed, trimmed access to raw records | Phase 4 |
 | Test database | `sales_warehouse_test` | Integration tests only (name must end with `_test`) | Phase 2 |
 
-No source data is loaded yet: `fact_sales` is empty until the ETL phase.
+Source data reaches **staging only** (Phase 4): `fact_sales` stays empty until the warehouse-load phase.
 
 ### 4.2 Database access components
 
@@ -171,8 +174,10 @@ flowchart LR
     CON --> PG[(PostgreSQL)]
     CON --> INIT["init_db.py<br/>database + schemas + star schema"]
     CON --> CHK["check_connection.py<br/>version, database, schemas"]
-    CON --> VER["verify_schema.py<br/>tables, columns, constraints,<br/>indexes, seed data"]
-    SQL["sql/setup/*.sql<br/>sql/ddl/warehouse/*.sql"] --> INIT
+    CON --> VER["verify_schema.py<br/>tables, columns, constraints,<br/>indexes, seed data, ETL objects"]
+    CON --> EXT["etl/extract_stage.py<br/>file checks, COPY, rules,<br/>reconciliation, batch log"]
+    SQL["sql/setup/*.sql<br/>sql/ddl/warehouse/*.sql<br/>sql/ddl/audit|staging/*.sql"] --> INIT
+    TQ["sql/transform/*.sql<br/>sql/quality/*.sql"] --> EXT
     SPEC["schema_spec.py<br/>expected structure"] --> VER
 ```
 
@@ -184,7 +189,7 @@ flowchart LR
 
 ## 5. Planned Project Structure
 
-> ✅ = exists now (after Phase 3). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
+> ✅ = exists now (after Phase 4). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
 
 ```text
 D:\postgres-sales-data-warehouse\
@@ -203,17 +208,20 @@ D:\postgres-sales-data-warehouse\
 ├── sql\
 │   ├── setup\                   ✅ 01_create_database.sql, 02_create_schemas.sql
 │   ├── ddl\warehouse\           ✅ 01–06 tables/constraints/indexes, 07 Unknown members, 08 dim_date
-│   ├── transform\               # staging → clean SQL
+│   ├── ddl\audit\               ✅ batch_log, rejected_rows, dq_results
+│   ├── ddl\staging\             ✅ stg_sales_raw, typed view + parse functions, stg_sales_clean
+│   ├── transform\               ✅ R01–R13 rejections, clean load (insert-only)
 │   ├── load\                    # dimension and fact UPSERTs
-│   ├── quality\                 # DQ check queries
+│   ├── quality\                 ✅ B01–B04, W01–W05, I01–I04 (read-only)
 │   └── analytics\               # BR-01 … BR-15 queries
 ├── src\                         ✅ Python package
 │   ├── logging_config.py        ✅ shared logging setup
-│   └── database\                ✅ config, connection, init_db, check_connection, schema_spec, verify_schema
+│   ├── database\                ✅ config, connection, init_db, check_connection, schema_spec, verify_schema
+│   └── etl\                     ✅ source_spec, source_file, batch_log, staging_loader, validation, extract_stage
 ├── tests\                       ✅ unit\ (no DB) and integration\ (dedicated *_test DB only)
 ├── config\                      # non-secret config files, if ever needed
 ├── scripts\                     # one-off utilities (e.g. batch file splitter)
-├── logs\                        # rotating log files (git-ignored)
+├── logs\                        ✅ rotating log files, e.g. extract_stage.log (git-ignored)
 └── .venv\                       # created on each machine; never copied (git-ignored)
 ```
 

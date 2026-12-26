@@ -1,7 +1,9 @@
-"""Verify the warehouse star schema against the approved design.
+"""Verify the warehouse star schema and the ETL (audit/staging) objects.
 
-Checks tables, columns (type, nullability, identity, generated, defaults),
-constraints, foreign keys, indexes, unknown members and the date dimension.
+Warehouse (Phase 3): tables, columns (type, nullability, identity, generated,
+defaults), constraints, foreign keys, indexes, unknown members, date dimension.
+ETL (Phase 4): audit and staging tables, constraints, multi-column foreign
+keys, indexes, the raw-fields view and the parse functions.
 Read-only: it never changes the database.
 
 Usage (from the project root)::
@@ -94,13 +96,18 @@ ActualColumn = tuple[str, bool, str, str, str | None]  # type, not_null, identit
 def compare_columns(
     expected: Mapping[str, Sequence[spec.ColumnSpec]],
     actual: Mapping[str, Mapping[str, ActualColumn]],
+    label: str = "warehouse.",
 ) -> list[str]:
-    """Return human-readable differences between expected and actual columns."""
+    """Return human-readable differences between expected and actual columns.
+
+    ``label`` prefixes table names in messages ("warehouse." for the star schema;
+    "" when keys are already "schema.table").
+    """
     problems: list[str] = []
     for table, columns in expected.items():
         live = actual.get(table)
         if live is None:
-            problems.append(f"missing table warehouse.{table}")
+            problems.append(f"missing table {label}{table}")
             continue
         expected_names = [c.name for c in columns]
         for extra in sorted(set(live) - set(expected_names)):
@@ -124,7 +131,7 @@ def compare_columns(
             if col.default is not None and default != col.default:
                 problems.append(f"{where}: default {default!r}, expected {col.default!r}")
     for table in sorted(set(actual) - set(expected)):
-        problems.append(f"unexpected table warehouse.{table}")
+        problems.append(f"unexpected table {label}{table}")
     return problems
 
 
@@ -195,6 +202,114 @@ def _verify_seed_data(conn: psycopg.Connection) -> list[str]:
     return problems
 
 
+_ETL_COLUMNS_SQL = """
+SELECT n.nspname || '.' || c.relname,
+       a.attname,
+       format_type(a.atttypid, a.atttypmod),
+       a.attnotnull,
+       a.attidentity,
+       a.attgenerated,
+       pg_get_expr(d.adbin, d.adrelid)
+FROM pg_attribute a
+JOIN pg_class c      ON c.oid = a.attrelid
+JOIN pg_namespace n  ON n.oid = c.relnamespace
+LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE n.nspname = ANY(%s) AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY 1, a.attnum
+"""
+
+_ETL_CONSTRAINTS_SQL = """
+SELECT n.nspname || '.' || c.relname, k.conname, k.contype
+FROM pg_constraint k
+JOIN pg_class c     ON c.oid = k.conrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = ANY(%s) AND k.contype IN ('p', 'u', 'c')
+"""
+
+_ETL_FOREIGN_KEYS_SQL = """
+SELECT k.conname,
+       sn.nspname || '.' || s.relname,
+       ARRAY(SELECT a.attname FROM unnest(k.conkey) WITH ORDINALITY AS u(attnum, ord)
+             JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.attnum ORDER BY u.ord),
+       rn.nspname || '.' || r.relname,
+       ARRAY(SELECT a.attname FROM unnest(k.confkey) WITH ORDINALITY AS u(attnum, ord)
+             JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.attnum ORDER BY u.ord)
+FROM pg_constraint k
+JOIN pg_class s      ON s.oid = k.conrelid
+JOIN pg_namespace sn ON sn.oid = s.relnamespace
+JOIN pg_class r      ON r.oid = k.confrelid
+JOIN pg_namespace rn ON rn.oid = r.relnamespace
+WHERE sn.nspname = ANY(%s) AND k.contype = 'f'
+"""
+
+_ETL_INDEXES_SQL = """
+SELECT i.relname, n.nspname || '.' || t.relname
+FROM pg_index x
+JOIN pg_class i     ON i.oid = x.indexrelid
+JOIN pg_class t     ON t.oid = x.indrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE n.nspname = ANY(%s) AND NOT x.indisprimary AND NOT x.indisunique
+"""
+
+_ETL_VIEWS_SQL = """
+SELECT n.nspname || '.' || c.relname, array_agg(a.attname::text ORDER BY a.attnum)
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+WHERE n.nspname = ANY(%s) AND c.relkind = 'v'
+GROUP BY 1
+"""
+
+_ETL_FUNCTIONS_SQL = """
+SELECT DISTINCT n.nspname || '.' || p.proname
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = ANY(%s)
+"""
+
+
+def verify_etl(conn: psycopg.Connection) -> list[str]:
+    """Return differences between the live audit/staging objects and the Phase 4 spec."""
+    schemas = list(spec.ETL_SCHEMAS)
+    problems: list[str] = []
+
+    actual_columns: dict[str, dict[str, ActualColumn]] = {}
+    for table, column, *details in conn.execute(_ETL_COLUMNS_SQL, (schemas,)).fetchall():
+        actual_columns.setdefault(table, {})[column] = tuple(details)  # type: ignore[assignment]
+    problems += compare_columns(spec.ETL_TABLE_COLUMNS, actual_columns, label="")
+
+    actual_constraints = {
+        f"{table}.{name}": contype for table, name, contype in conn.execute(_ETL_CONSTRAINTS_SQL, (schemas,))
+    }
+    expected_constraints = {
+        f"{table}.{name}": contype
+        for table, constraints in spec.ETL_TABLE_CONSTRAINTS.items()
+        for name, contype in constraints.items()
+    }
+    problems += compare_named("constraint", expected_constraints, actual_constraints)
+    for extra in sorted(set(actual_constraints) - set(expected_constraints)):
+        problems.append(f"unexpected constraint {extra}")
+
+    actual_fks = {
+        name: (table, tuple(cols), ref, tuple(ref_cols))
+        for name, table, cols, ref, ref_cols in conn.execute(_ETL_FOREIGN_KEYS_SQL, (schemas,))
+    }
+    problems += compare_named("foreign key", spec.ETL_FOREIGN_KEYS, actual_fks)
+    for extra in sorted(set(actual_fks) - set(spec.ETL_FOREIGN_KEYS)):
+        problems.append(f"unexpected foreign key {extra}")
+
+    actual_indexes = dict(conn.execute(_ETL_INDEXES_SQL, (schemas,)).fetchall())
+    problems += compare_named("index", spec.ETL_SECONDARY_INDEXES, actual_indexes)
+
+    actual_views = {name: tuple(cols) for name, cols in conn.execute(_ETL_VIEWS_SQL, (schemas,))}
+    problems += compare_named("view", spec.ETL_VIEWS, actual_views)
+    for extra in sorted(set(actual_views) - set(spec.ETL_VIEWS)):
+        problems.append(f"unexpected view {extra}")
+
+    actual_functions = {row[0] for row in conn.execute(_ETL_FUNCTIONS_SQL, (schemas,))}
+    problems += [f"missing function {name}" for name in spec.ETL_FUNCTIONS if name not in actual_functions]
+    return problems
+
+
 def row_counts(conn: psycopg.Connection) -> dict[str, int]:
     """Row count per warehouse table (informational)."""
     return {
@@ -223,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("Verifying warehouse schema in %s", config.safe_target)
     try:
         with database_connection(config) as conn:
-            problems = verify_warehouse(conn)
+            problems = verify_warehouse(conn) + verify_etl(conn)
             counts = row_counts(conn) if not problems else {}
     except DatabaseConnectionError as exc:
         logger.error("%s", exc)
@@ -241,12 +356,20 @@ def main(argv: list[str] | None = None) -> int:
     for table, count in counts.items():
         logger.info("%-14s rows: %d", table, count)
     logger.info(
-        "Schema verification PASSED: %d tables, %d primary/unique/check constraints, %d foreign keys, "
-        "%d secondary indexes",
+        "Schema verification PASSED: warehouse %d tables, %d primary/unique/check constraints, "
+        "%d foreign keys, %d secondary indexes",
         len(spec.EXPECTED_TABLES),
         sum(len(c) for c in spec.TABLE_CONSTRAINTS.values()),
         len(spec.FACT_FOREIGN_KEYS),
         len(spec.SECONDARY_INDEXES),
+    )
+    logger.info(
+        "ETL objects PASSED: %d audit/staging tables, %d constraints, %d foreign keys, %d view(s), %d functions",
+        len(spec.ETL_TABLE_COLUMNS),
+        sum(len(c) for c in spec.ETL_TABLE_CONSTRAINTS.values()),
+        len(spec.ETL_FOREIGN_KEYS),
+        len(spec.ETL_VIEWS),
+        len(spec.ETL_FUNCTIONS),
     )
     return EXIT_OK
 

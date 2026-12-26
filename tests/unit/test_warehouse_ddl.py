@@ -22,6 +22,14 @@ EXPECTED_FILES = [
     "07_seed_unknown_members.sql",
     "08_populate_dim_date.sql",
 ]
+ETL_FILES = [
+    "01_batch_log.sql",
+    "01_stg_sales_raw.sql",
+    "02_v_stg_sales_raw_fields.sql",
+    "03_stg_sales_clean.sql",
+    "02_rejected_rows.sql",
+    "03_dq_results.sql",
+]
 ALL_SQL = sorted((PROJECT_ROOT / "sql").rglob("*.sql"))
 
 
@@ -150,11 +158,16 @@ def recorded_calls(monkeypatch):
 
 def test_initialise_applies_schemas_then_ddl_in_order(fake_config: DatabaseConfig, recorded_calls):
     init_db.initialise_database(fake_config)
+    assert recorded_calls == ["create_db", "02_create_schemas.sql", *EXPECTED_FILES, *ETL_FILES]
+
+
+def test_initialise_without_etl(fake_config: DatabaseConfig, recorded_calls):
+    init_db.initialise_database(fake_config, include_etl=False)
     assert recorded_calls == ["create_db", "02_create_schemas.sql", *EXPECTED_FILES]
 
 
 def test_initialise_schemas_only(fake_config: DatabaseConfig, recorded_calls):
-    init_db.initialise_database(fake_config, create_database=False, include_warehouse=False)
+    init_db.initialise_database(fake_config, create_database=False, include_warehouse=False, include_etl=False)
     assert recorded_calls == ["02_create_schemas.sql"]
 
 
@@ -178,4 +191,6 @@ def test_main_test_flag_uses_test_settings(monkeypatch, tmp_path):
         init_db, "initialise_database", lambda config, **kwargs: seen.update(db=config.dbname, **kwargs)
     )
     assert init_db.main(["--env-file", str(env_file), "--test", "--schemas-only"]) == 0
-    assert seen == {"db": "sales_warehouse_test", "create_database": True, "include_warehouse": False}
+    assert seen == {
+        "db": "sales_warehouse_test", "create_database": True, "include_warehouse": False, "include_etl": False,
+    }

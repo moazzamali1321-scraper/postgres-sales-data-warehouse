@@ -188,3 +188,180 @@ UNKNOWN_MEMBER_TABLES: dict[str, str] = {
 DIM_DATE_FIRST = "2014-01-01"
 DIM_DATE_LAST = "2018-12-31"
 DIM_DATE_ROWS = 1826
+
+
+# =============================================================================
+# Phase 4: audit and staging objects. Keys are "schema.table".
+# =============================================================================
+
+_TS = "timestamp with time zone"
+
+ETL_TABLE_COLUMNS: dict[str, list[ColumnSpec]] = {
+    "audit.batch_log": [
+        ColumnSpec("batch_id", "bigint", identity=True),
+        ColumnSpec("source_name", "character varying(50)"),
+        ColumnSpec("source_file", "text"),
+        ColumnSpec("file_sha256", "character(64)", not_null=False),
+        ColumnSpec("file_size_bytes", "bigint", not_null=False),
+        ColumnSpec("source_header", "jsonb", not_null=False),
+        ColumnSpec("status", "character varying(10)", default="'RUNNING'::character varying"),
+        ColumnSpec("rows_read", "integer", not_null=False),
+        ColumnSpec("rows_staged", "integer", not_null=False),
+        ColumnSpec("rows_valid", "integer", not_null=False),
+        ColumnSpec("rows_rejected", "integer", not_null=False),
+        ColumnSpec("rows_inserted", "integer", not_null=False),
+        ColumnSpec("rows_updated", "integer", not_null=False),
+        ColumnSpec("rows_unchanged", "integer", not_null=False),
+        ColumnSpec("error_message", "text", not_null=False),
+        ColumnSpec("started_at", _TS, default="now()"),
+        ColumnSpec("finished_at", _TS, not_null=False),
+        ColumnSpec("updated_at", _TS, default="now()"),
+    ],
+    "staging.stg_sales_raw": [
+        ColumnSpec("batch_id", "bigint"),
+        ColumnSpec("source_record_no", "integer"),
+        ColumnSpec("source_line_no", "integer"),
+        ColumnSpec("raw_record", "jsonb"),
+        ColumnSpec("field_count", "integer", not_null=False, generated=True),
+        ColumnSpec("ingested_at", _TS, default="now()"),
+    ],
+    "staging.stg_sales_clean": [
+        ColumnSpec("batch_id", "bigint"),
+        ColumnSpec("source_record_no", "integer"),
+        ColumnSpec("source_row_id", "integer"),
+        ColumnSpec("order_id", "character varying(20)"),
+        ColumnSpec("order_date", "date"),
+        ColumnSpec("ship_date", "date"),
+        ColumnSpec("ship_mode", "character varying(20)"),
+        ColumnSpec("customer_id", "character varying(20)"),
+        ColumnSpec("customer_name", "character varying(100)"),
+        ColumnSpec("segment", "character varying(20)"),
+        ColumnSpec("country", "character varying(50)"),
+        ColumnSpec("city", "character varying(100)"),
+        ColumnSpec("state", "character varying(50)"),
+        ColumnSpec("postal_code", "character(5)"),
+        ColumnSpec("region", "character varying(20)"),
+        ColumnSpec("product_id", "character varying(20)"),
+        ColumnSpec("category", "character varying(30)"),
+        ColumnSpec("sub_category", "character varying(30)"),
+        ColumnSpec("product_name", "character varying(255)"),
+        ColumnSpec("sales", "numeric(12,4)"),
+        ColumnSpec("quantity", "integer"),
+        ColumnSpec("discount", "numeric(5,4)"),
+        ColumnSpec("profit", "numeric(12,4)"),
+        ColumnSpec("validated_at", _TS, default="now()"),
+    ],
+    "audit.rejected_rows": [
+        ColumnSpec("rejected_row_id", "bigint", identity=True),
+        ColumnSpec("batch_id", "bigint"),
+        ColumnSpec("source_record_no", "integer"),
+        ColumnSpec("rule_code", "character varying(10)"),
+        ColumnSpec("column_name", "character varying(50)", not_null=False),
+        ColumnSpec("raw_value", "text", not_null=False),
+        ColumnSpec("message", "text"),
+        ColumnSpec("rejected_at", _TS, default="now()"),
+    ],
+    "audit.dq_results": [
+        ColumnSpec("dq_result_id", "bigint", identity=True),
+        ColumnSpec("batch_id", "bigint"),
+        ColumnSpec("check_code", "character varying(10)"),
+        ColumnSpec("check_name", "character varying(200)"),
+        ColumnSpec("severity", "character varying(10)"),
+        ColumnSpec("status", "character varying(4)"),
+        ColumnSpec("affected_count", "bigint", default="0"),
+        ColumnSpec("details", "jsonb", not_null=False),
+        ColumnSpec("checked_at", _TS, default="now()"),
+    ],
+}
+
+ETL_TABLE_CONSTRAINTS: dict[str, dict[str, str]] = {
+    "audit.batch_log": {
+        "pk_batch_log": "p",
+        "ck_batch_log_key": "c",
+        "ck_batch_log_status": "c",
+        "ck_batch_log_sha256": "c",
+        "ck_batch_log_finished": "c",
+        "ck_batch_log_counts": "c",
+    },
+    "staging.stg_sales_raw": {
+        "pk_stg_sales_raw": "p",
+        "ck_stg_sales_raw_is_array": "c",
+        "ck_stg_sales_raw_record_no": "c",
+        "ck_stg_sales_raw_line_no": "c",
+    },
+    "staging.stg_sales_clean": {
+        "pk_stg_sales_clean": "p",
+        "uq_stg_sales_clean_record": "u",
+        "ck_stg_sales_clean_row_id": "c",
+        "ck_stg_sales_clean_quantity": "c",
+        "ck_stg_sales_clean_sales": "c",
+        "ck_stg_sales_clean_discount": "c",
+        "ck_stg_sales_clean_ship_after_order": "c",
+        "ck_stg_sales_clean_postal_code": "c",
+        "ck_stg_sales_clean_segment": "c",
+        "ck_stg_sales_clean_region": "c",
+        "ck_stg_sales_clean_category": "c",
+        "ck_stg_sales_clean_ship_mode": "c",
+    },
+    "audit.rejected_rows": {
+        "pk_rejected_rows": "p",
+        "ck_rejected_rows_key": "c",
+        "ck_rejected_rows_rule_code": "c",
+        "uq_rejected_rows_rule": "u",
+    },
+    "audit.dq_results": {
+        "pk_dq_results": "p",
+        "ck_dq_results_key": "c",
+        "uq_dq_results_check": "u",
+        "ck_dq_results_check_code": "c",
+        "ck_dq_results_severity": "c",
+        "ck_dq_results_status": "c",
+        "ck_dq_results_affected": "c",
+    },
+}
+
+# name -> (table, columns, referenced table, referenced columns)
+ETL_FOREIGN_KEYS: dict[str, tuple[str, tuple[str, ...], str, tuple[str, ...]]] = {
+    "fk_stg_sales_raw_batch": ("staging.stg_sales_raw", ("batch_id",), "audit.batch_log", ("batch_id",)),
+    "fk_stg_sales_clean_raw": (
+        "staging.stg_sales_clean",
+        ("batch_id", "source_record_no"),
+        "staging.stg_sales_raw",
+        ("batch_id", "source_record_no"),
+    ),
+    "fk_rejected_rows_raw": (
+        "audit.rejected_rows",
+        ("batch_id", "source_record_no"),
+        "staging.stg_sales_raw",
+        ("batch_id", "source_record_no"),
+    ),
+    "fk_dq_results_batch": ("audit.dq_results", ("batch_id",), "audit.batch_log", ("batch_id",)),
+}
+
+# Secondary indexes: name -> table
+ETL_SECONDARY_INDEXES: dict[str, str] = {
+    "ix_batch_log_sha256_status": "audit.batch_log",
+}
+
+STAGING_FIELD_COLUMNS: tuple[str, ...] = (
+    "row_id", "order_id", "order_date", "ship_date", "ship_mode", "customer_id", "customer_name",
+    "segment", "country", "city", "state", "postal_code", "region", "product_id", "category",
+    "sub_category", "product_name", "sales", "quantity", "discount", "profit",
+)
+
+ETL_VIEWS: dict[str, tuple[str, ...]] = {
+    "staging.v_stg_sales_raw_fields": (
+        "batch_id", "source_record_no", "source_line_no", "raw_record",
+        *STAGING_FIELD_COLUMNS,
+        "row_id_int", "order_date_parsed", "ship_date_parsed", "quantity_int",
+        "sales_num", "discount_num", "profit_num", "postal_code_5",
+    ),
+}
+
+ETL_FUNCTIONS: tuple[str, ...] = (
+    "staging.try_parse_decimal4",
+    "staging.try_parse_int",
+    "staging.try_parse_mdy_date",
+)
+
+ETL_SCHEMAS: tuple[str, ...] = ("audit", "staging")
