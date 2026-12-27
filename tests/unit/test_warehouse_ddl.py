@@ -30,6 +30,13 @@ ETL_FILES = [
     "02_rejected_rows.sql",
     "03_dq_results.sql",
 ]
+
+LOAD_FILES = [
+    "01_load_log.sql",
+    "02_load_check_results.sql",
+    "03_watermark.sql",
+    "04_fact_sales_batch_fk.sql",
+]
 ALL_SQL = sorted((PROJECT_ROOT / "sql").rglob("*.sql"))
 
 
@@ -158,7 +165,17 @@ def recorded_calls(monkeypatch):
 
 def test_initialise_applies_schemas_then_ddl_in_order(fake_config: DatabaseConfig, recorded_calls):
     init_db.initialise_database(fake_config)
+    assert recorded_calls == ["create_db", "02_create_schemas.sql", *EXPECTED_FILES, *ETL_FILES, *LOAD_FILES]
+
+
+def test_initialise_without_load(fake_config: DatabaseConfig, recorded_calls):
+    init_db.initialise_database(fake_config, include_load=False)
     assert recorded_calls == ["create_db", "02_create_schemas.sql", *EXPECTED_FILES, *ETL_FILES]
+
+
+def test_load_ddl_scripts_exist_in_order():
+    assert [s.name for s in init_db.LOAD_DDL_SCRIPTS] == LOAD_FILES
+    assert all(s.is_file() and s.parent.name == "load" for s in init_db.LOAD_DDL_SCRIPTS)
 
 
 def test_initialise_without_etl(fake_config: DatabaseConfig, recorded_calls):
@@ -193,4 +210,5 @@ def test_main_test_flag_uses_test_settings(monkeypatch, tmp_path):
     assert init_db.main(["--env-file", str(env_file), "--test", "--schemas-only"]) == 0
     assert seen == {
         "db": "sales_warehouse_test", "create_database": True, "include_warehouse": False, "include_etl": False,
+        "include_load": False,
     }

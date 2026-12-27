@@ -101,7 +101,8 @@ def test_initialisation_rerun_changes_nothing(initialised_test_db):
     with database_connection(initialised_test_db) as conn:
         after = _catalog_snapshot(conn)
     assert after == before
-    assert before[1] == 43 and before[2] == 19  # 37 p/u/c + 6 FKs; 12 constraint indexes + 7 secondary
+    # 37 p/u/c + 6 star FKs + fk_fact_sales_batch (Phase 5, P5-05); 12 constraint indexes + 7 secondary
+    assert before[1] == 44 and before[2] == 19
 
 
 def test_verify_detects_schema_drift(rollback_conn):
@@ -395,7 +396,18 @@ def test_identical_content_with_different_row_ids_is_allowed(rollback_conn):
 
 def test_batch_id_is_optional(rollback_conn):
     assert insert_fact(rollback_conn)["batch_id"] is None
-    assert insert_fact(rollback_conn, source_row_id=900010, batch_id=42)["batch_id"] == 42
+    # Phase 5 (P5-05): batch_id references audit.batch_log; this batch row is rolled back with the test.
+    batch_id = rollback_conn.execute(
+        "INSERT INTO audit.batch_log (source_name, source_file) VALUES ('schema_test', 'x.csv') RETURNING batch_id"
+    ).fetchone()[0]
+    assert insert_fact(rollback_conn, source_row_id=900010, batch_id=batch_id)["batch_id"] == batch_id
+
+
+def test_batch_id_must_reference_a_batch(rollback_conn):
+    missing = rollback_conn.execute("SELECT COALESCE(max(batch_id), 0) + 1000 FROM audit.batch_log").fetchone()[0]
+    with pytest.raises(errors.ForeignKeyViolation) as excinfo:
+        insert_fact(rollback_conn, source_row_id=900011, batch_id=missing)
+    assert excinfo.value.diag.constraint_name == "fk_fact_sales_batch"
 
 
 # ---- dimension domain checks --------------------------------------------------------

@@ -4,6 +4,8 @@ Warehouse (Phase 3): tables, columns (type, nullability, identity, generated,
 defaults), constraints, foreign keys, indexes, unknown members, date dimension.
 ETL (Phase 4): audit and staging tables, constraints, multi-column foreign
 keys, indexes, the raw-fields view and the parse functions.
+Load (Phase 5): load log, load check results and watermark tables, their
+constraints and indexes, and the validated fact_sales.batch_id foreign key.
 Read-only: it never changes the database.
 
 Usage (from the project root)::
@@ -268,17 +270,25 @@ WHERE n.nspname = ANY(%s)
 
 
 def verify_etl(conn: psycopg.Connection) -> list[str]:
-    """Return differences between the live audit/staging objects and the Phase 4 spec."""
+    """Return differences between the live audit/staging objects and the Phase 4 spec.
+
+    The Phase 5 load tables also live in the audit schema; they are checked by
+    ``verify_load`` and skipped here.
+    """
     schemas = list(spec.ETL_SCHEMAS)
+    load_tables = set(spec.LOAD_TABLE_COLUMNS)
     problems: list[str] = []
 
     actual_columns: dict[str, dict[str, ActualColumn]] = {}
     for table, column, *details in conn.execute(_ETL_COLUMNS_SQL, (schemas,)).fetchall():
-        actual_columns.setdefault(table, {})[column] = tuple(details)  # type: ignore[assignment]
+        if table not in load_tables:
+            actual_columns.setdefault(table, {})[column] = tuple(details)  # type: ignore[assignment]
     problems += compare_columns(spec.ETL_TABLE_COLUMNS, actual_columns, label="")
 
     actual_constraints = {
-        f"{table}.{name}": contype for table, name, contype in conn.execute(_ETL_CONSTRAINTS_SQL, (schemas,))
+        f"{table}.{name}": contype
+        for table, name, contype in conn.execute(_ETL_CONSTRAINTS_SQL, (schemas,))
+        if table not in load_tables
     }
     expected_constraints = {
         f"{table}.{name}": contype
@@ -292,6 +302,7 @@ def verify_etl(conn: psycopg.Connection) -> list[str]:
     actual_fks = {
         name: (table, tuple(cols), ref, tuple(ref_cols))
         for name, table, cols, ref, ref_cols in conn.execute(_ETL_FOREIGN_KEYS_SQL, (schemas,))
+        if table not in load_tables
     }
     problems += compare_named("foreign key", spec.ETL_FOREIGN_KEYS, actual_fks)
     for extra in sorted(set(actual_fks) - set(spec.ETL_FOREIGN_KEYS)):
@@ -307,6 +318,68 @@ def verify_etl(conn: psycopg.Connection) -> list[str]:
 
     actual_functions = {row[0] for row in conn.execute(_ETL_FUNCTIONS_SQL, (schemas,))}
     problems += [f"missing function {name}" for name in spec.ETL_FUNCTIONS if name not in actual_functions]
+    return problems
+
+
+_LOAD_INDEXES_SQL = """
+SELECT i.relname, n.nspname || '.' || t.relname, x.indisunique, x.indpred IS NOT NULL
+FROM pg_index x
+JOIN pg_class i     ON i.oid = x.indexrelid
+JOIN pg_class t     ON t.oid = x.indrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE n.nspname = 'audit' AND NOT x.indisprimary
+  AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = x.indexrelid)
+"""
+
+_FACT_BATCH_FK_VALID_SQL = """
+SELECT convalidated FROM pg_constraint
+WHERE conname = 'fk_fact_sales_batch' AND conrelid = 'warehouse.fact_sales'::regclass
+"""
+
+
+def verify_load(conn: psycopg.Connection) -> list[str]:
+    """Return differences between the live Phase 5 load objects and the spec."""
+    load_tables = set(spec.LOAD_TABLE_COLUMNS)
+    problems: list[str] = []
+
+    actual_columns: dict[str, dict[str, ActualColumn]] = {}
+    for table, column, *details in conn.execute(_ETL_COLUMNS_SQL, (["audit"],)).fetchall():
+        if table in load_tables:
+            actual_columns.setdefault(table, {})[column] = tuple(details)  # type: ignore[assignment]
+    problems += compare_columns(spec.LOAD_TABLE_COLUMNS, actual_columns, label="")
+
+    actual_constraints = {
+        f"{table}.{name}": contype
+        for table, name, contype in conn.execute(_ETL_CONSTRAINTS_SQL, (["audit"],))
+        if table in load_tables
+    }
+    expected_constraints = {
+        f"{table}.{name}": contype
+        for table, constraints in spec.LOAD_TABLE_CONSTRAINTS.items()
+        for name, contype in constraints.items()
+    }
+    problems += compare_named("constraint", expected_constraints, actual_constraints)
+    for extra in sorted(set(actual_constraints) - set(expected_constraints)):
+        problems.append(f"unexpected constraint {extra}")
+
+    actual_fks = {
+        name: (table, tuple(cols), ref, tuple(ref_cols))
+        for name, table, cols, ref, ref_cols in conn.execute(_ETL_FOREIGN_KEYS_SQL, (["audit", "warehouse"],))
+        if table in load_tables or name in spec.LOAD_FOREIGN_KEYS
+    }
+    problems += compare_named("foreign key", spec.LOAD_FOREIGN_KEYS, actual_fks)
+    for extra in sorted(set(actual_fks) - set(spec.LOAD_FOREIGN_KEYS)):
+        problems.append(f"unexpected foreign key {extra}")
+    validated = conn.execute(_FACT_BATCH_FK_VALID_SQL).fetchone()
+    if validated is not None and not validated[0]:
+        problems.append("foreign key fk_fact_sales_batch is not validated")
+
+    actual_indexes = {
+        name: (table, unique, partial)
+        for name, table, unique, partial in conn.execute(_LOAD_INDEXES_SQL)
+        if table in load_tables
+    }
+    problems += compare_named("index", spec.LOAD_INDEXES, actual_indexes)
     return problems
 
 
@@ -338,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("Verifying warehouse schema in %s", config.safe_target)
     try:
         with database_connection(config) as conn:
-            problems = verify_warehouse(conn) + verify_etl(conn)
+            problems = verify_warehouse(conn) + verify_etl(conn) + verify_load(conn)
             counts = row_counts(conn) if not problems else {}
     except DatabaseConnectionError as exc:
         logger.error("%s", exc)
@@ -370,6 +443,13 @@ def main(argv: list[str] | None = None) -> int:
         len(spec.ETL_FOREIGN_KEYS),
         len(spec.ETL_VIEWS),
         len(spec.ETL_FUNCTIONS),
+    )
+    logger.info(
+        "Load objects PASSED: %d load tables, %d constraints, %d foreign keys, %d indexes",
+        len(spec.LOAD_TABLE_COLUMNS),
+        sum(len(c) for c in spec.LOAD_TABLE_CONSTRAINTS.values()),
+        len(spec.LOAD_FOREIGN_KEYS),
+        len(spec.LOAD_INDEXES),
     )
     return EXIT_OK
 

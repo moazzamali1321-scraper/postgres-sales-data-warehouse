@@ -2,7 +2,7 @@
 
 **Project:** PostgreSQL Sales Data Warehouse
 **Location:** `D:\postgres-sales-data-warehouse`
-**Last updated:** 2026-12-26
+**Last updated:** 2026-12-27
 
 ---
 
@@ -14,9 +14,105 @@
 | 2 | Environment & Database Setup | ✅ **Completed**: cloud verified and locally verified (2026-12-24) | ✅ 52/52 pytest passed (×2 runs) + CLI checks (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you): 41 unit + all integration tests passed, connection check passed (PostgreSQL 17.12 in Docker) |
 | 3 | Data Warehouse Design & Schema Implementation | ✅ **Completed and locally verified** — commit `97dc117` | ✅ 173/173 pytest passed (×2 runs, plus 173/173 on a brand-new database) + `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you), commit `97dc117` |
 | 4 | Data Extraction & Staging | ✅ **Completed: cloud verified and locally verified** (2026-12-26) | ✅ 373/373 pytest passed (×2 runs) before the audit fixes; **389/389** after them + real-file extraction, `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you, PostgreSQL 17.12): `init_db` + `verify_schema` PASSED on the test and main databases; real CSV extraction `SUCCESS` (9,994 read / staged / valid, 0 rejected); identical re-run `SKIPPED`. After the audit fixes: `init_db --test` + `verify_schema --test` PASSED and the full pytest suite **389 passed** on `sales_warehouse_test` |
-| 5+ | Defined by future phase prompts | ⏸️ Not started | – | – |
+| 5 | Warehouse Loading | 🟡 **Implemented and cloud verified** (2026-12-27); not committed | ✅ **602/602** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real-file load with exact totals (PostgreSQL 16.16) | ⏳ **Pending** (run by you). First production load **not run** |
+| 6+ | Defined by future phase prompts | ⏸️ Not started | – | – |
 
 > **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" = run by you on the Windows 11 PC and reported back. Claude cannot execute commands on that machine, so local results are recorded **as you reported them**.
+
+---
+
+## Phase 5 – Warehouse Loading 🟡 implemented and cloud verified (2026-12-27); local verification pending
+
+**Objective:** Load successful extraction batches from clean staging into the star schema: Type 1 dimensions, fact UPSERT with lineage, watermark, load checks, safe concurrency with extraction, and reprocessing of the latest batch. Implemented exactly as the approved final technical design (P5-01 … P5-16, checks L01–L10). **The first production load into the main database was not run** (it needs your go-ahead and a backup first). Nothing has been committed or pushed.
+
+### Approved decisions applied
+
+| # | Decision | Implementation |
+|---|---|---|
+| P5-01 | Separate command | `python -m src.etl.load_warehouse` (`--batch-id`, `--reprocess`, `--list`, `--test`, `--env-file`, `--log-file`) |
+| P5-02 | Own load audit table | `audit.load_log` (one row per attempt); the reserved count columns of `audit.batch_log` stay NULL |
+| P5-03 | Check results table | `audit.load_check_results`, codes `L01`–`L10` |
+| P5-04 | Incremental unit and late-arriving rule | One extraction batch, all clean rows. Late iff `order_date < last_order_date − ETL_LOOKBACK_DAYS` (strict), `last_order_date` read from the locked watermark row before the batch; no watermark = none late. L08 counts only inserted/updated late rows (warning). `last_order_date = GREATEST(old, batch max)`. `ETL_LOOKBACK_DAYS` integer 0–3650, default 7, otherwise exit 1 |
+| P5-05 | Lineage | FK `fk_fact_sales_batch` (`fact_sales.batch_id` → `audit.batch_log`, nullable, default action; added `NOT VALID`, then validated). `batch_id` = the batch that last **changed** the fact |
+| P5-06 | Type 1 dimensions | In-batch winner `DISTINCT ON (key) ORDER BY key, order_date DESC, source_record_no DESC`; attributes rewritten only when different; Unknown members never updated (`WHERE key <> -1`); collisions block (L03) |
+| P5-07 | Strict order | Only the lowest `RUNNING`-or-loadable batch above the watermark may load, and only if `SUCCESS`; `--batch-id N` never skips; `--reprocess` only for the latest loaded batch, later batches do not block it; no skip mechanism |
+| P5-08 | Dates outside `dim_date` | Block the load (L02) |
+| P5-09 | Missing dimension keys | `COALESCE(key, -1)`; L04 blocks any −1 key |
+| P5-10 | Checks | L01–L10 (L01–L07 blocking, L08–L09 warning, L10 info) |
+| P5-11 | Loader lock and safe finalisation | Try-only advisory lock `sales_warehouse:load_warehouse:<source>`; load rows finalised only while `RUNNING`; partial unique index `uq_load_log_batch_success` |
+| P5-12 | Test-only cleanup | `tests/integration/cleanup.py` extended to load rows, facts, test-source watermarks and unreferenced dimension rows created during a test; same three guards |
+| P5-13 | Transactions | One work transaction per batch; the loader stops at the first failure |
+| P5-14 | Initial load | The existing full-file batch; batch splitting deferred |
+| P5-15 | Phase 4 untouched | No Phase 4 production file changed; helpers copied into `load_warehouse.py` |
+| P5-16 | Admission and concurrency (revised) | Work connection: explicit `READ COMMITTED`, `SET LOCAL lock_timeout '30s'`; **S1** shared transaction-level try-lock on the extraction key (false → exit 5, nothing written); **S2** watermark row `FOR UPDATE`; **S3** one admission statement. Control connection: autocommit, session `lock_timeout` 30 s; loader lock → watermark row if missing → abandoned loads `FAILED` → `RUNNING` load row only after admission. Order of work, conditional watermark advance and `SUCCESS`, rollback + `FAILED` through the control connection, exit-code mapping (55P03/40P01/40001 → 5, statement timeout → 4) as approved |
+
+### Deliverables
+
+| File | Status | Purpose |
+|---|---|---|
+| `sql/ddl/load/01_load_log.sql`, `02_load_check_results.sql`, `03_watermark.sql`, `04_fact_sales_batch_fk.sql` | new | Load tables, indexes, comments; FK on `fact_sales.batch_id` (idempotent) |
+| `sql/load/00`–`10` (11 files) | new | S1, S2, S3; four dimension upserts; fact classification; fact upsert; watermark advance; describe batch |
+| `sql/load_quality/l01`–`l10` (10 files) | new | Load checks (read-only, one row `(affected_count, details)` each) |
+| `src/etl/load_spec.py`, `load_log.py`, `warehouse_loader.py`, `load_checks.py`, `load_warehouse.py` | new | Spec and check registry; load lifecycle, admission decision (`resolve_request`, pure); warehouse writes; checks; orchestration and CLI |
+| `src/database/init_db.py` | modified | Applies the 4 load DDL scripts after the ETL DDL; `include_load`; `--schemas-only` skips them |
+| `src/database/schema_spec.py`, `verify_schema.py` | modified | Load object spec; `verify_load` ("Load objects PASSED"); `verify_etl` ignores the load tables |
+| `.env.example` | modified | `ETL_LOOKBACK_DAYS=7` |
+| `tests/unit/test_load_rules.py` | new | SQL rules, registry, admission decisions, lookback validation, CLI exit codes |
+| `tests/integration/test_load_warehouse.py`, `test_load_concurrency.py`, `test_extract_invariants.py`, `load_helpers.py` | new | Loading, checks, ordering, late-arriving, reprocess; concurrency, kills, timeouts, isolation; invariants I1/I2; shared helpers |
+| `tests/integration/cleanup.py`, `conftest.py` | modified | P5-12 cleanup; `load_env` fixture |
+| `tests/unit/test_warehouse_ddl.py`, `test_verify_schema.py`, `tests/integration/test_database_integration.py`, `test_warehouse_schema.py` | modified | Expected init calls and `include_load`; `verify_load`; audit tables 3 → 6; FK-aware Phase 3 schema tests (see *Deviations*) |
+| `docs/etl_strategy.md`, `data_model.md`, `architecture.md`, `environment_setup.md`, `README.md`, this file | modified | Phase 5 documentation |
+
+### Database objects added
+
+| Schema | Objects |
+|---|---|
+| `audit` | `load_log` (+ partial unique index `uq_load_log_batch_success`, index `ix_load_log_source_status`), `load_check_results`, `watermark` |
+| `warehouse` | FK `fk_fact_sales_batch` on `fact_sales.batch_id` (no new tables) |
+| Totals (checked by `verify_schema`) | 3 tables, 15 primary/unique/check constraints, 5 foreign keys, 2 indexes |
+
+### Cloud verification (Claude, PostgreSQL 16.16, Python 3.13.18)
+
+| Check | Result |
+|---|---|
+| All DDL (Phases 2–5) on a brand-new database (`p5_smoke_test`), applied twice | ✅ both runs complete; `verify_schema` PASSED (warehouse, ETL objects, Load objects) |
+| `init_db --test` upgrading the Phase 4 test database, then `verify_schema --test` | ✅ PASSED; `fk_fact_sales_batch` validated |
+| `pytest` full suite on `sales_warehouse_test` | ✅ **602 passed, 0 failed, 0 skipped**, run 1 (172.9 s) and run 2 (150.6 s) |
+| `pytest -m "not integration"` | ✅ 435 passed, 167 deselected |
+| `pytest` without a test database | ✅ 436 passed, 166 skipped (one integration-folder test needs no database) |
+| Test database after each run | ✅ clean: 0 facts, 0 loads, 0 watermarks, only the Unknown members; only the two older manual batches remain |
+| Lint (ruff E/F/W/I/B/UP, line length 120) and `git diff --no-index --check` | ✅ clean |
+| Phase 4 regression (all Phase 4 tests, unchanged) | ✅ pass |
+
+**Real Sample Superstore load (cloud scratch database `p5_smoke_test`, not the test or main database):** extraction `SUCCESS`, then `load_warehouse` exit 0: all 10 checks `PASS`; 9,994 facts inserted; dimension rows 794 customers, 1,895 products, 633 locations, 5 ship modes (with the Unknown members); sales **2,297,200.8603**, profit **286,397.0217**, quantity **37,873**, **5,009** orders; order dates 2014-01-03 … 2017-12-30, ship dates up to 2018-01-05; watermark batch 1, `last_order_date` 2017-12-30. Re-run → nothing to load; `--batch-id 1` → already loaded; `--reprocess --batch-id 1` → 9,994 unchanged; `--reprocess --batch-id 2` → refused (exit 3); `--force` extraction + load → 9,994 unchanged, facts keep `batch_id` 1, watermark moved to batch 2. The same real-file load also runs in the integration suite.
+
+**Scenarios covered by integration tests:** first load and audit rows; re-run and already-loaded no-ops; identical replay (lineage kept); changed row (update, new batch); Type 1 winner and overwrite warning; L02, L03, L04, L05, L07 failures (everything rolled back, `FAILED` + results recorded, batch still loadable); unexpected error (exit 4); deadlock and serialization (exit 5); statement timeout (exit 4); strict order 1/2/3; `FAILED` extraction batches; orphaned `RUNNING` batch; other-source and missing batches; anomaly below the watermark; late-arriving boundaries (lookback 7 → threshold 2017-12-23; lookback 0; leap day 2016-02-29; no watermark; old-only batch; unchanged replay; updated old row); reprocess RP1–RP8 (no-op, drift repair with lineage, non-latest refused, nothing loaded refused, later pending/RUNNING batches ignored, stale facts block, extraction running → exit 5). Concurrency: second loader and extraction locked out during a load; second loader locked out between batches; load during extraction; extraction between batches stops the loader; **batch 2 `RUNNING` / batch 3 `SUCCESS` with `mark_abandoned` patched → batch 3 never loads first**; real protocol prevents batch 3 while batch 2 extracts; uncommitted and unfinished batch rows under the extraction lock; `SUCCESS` committed before and after admission (extraction control killed); `REPEATABLE READ` server default overridden; lost loader lock (control killed, second loader, no double load); killed loader control; killed work connection; watermark and control lock timeouts. Invariants: I1 (lock key unchanged; shared holder → extraction exit 5, no batch row), I2 (extraction never writes warehouse or load tables).
+
+### Deviations from the approved plan (reported, no change in behaviour)
+
+| Item | Plan | Implemented | Why |
+|---|---|---|---|
+| `tmp_fact_load` lifetime | `CREATE TEMP TABLE … ON COMMIT DROP` | Plain `CREATE TEMP TABLE`, with a **new work connection per batch** (closed after the batch) | An existing project rule test forbids the words of destructive statements in every SQL file, comments included; the temporary table still never outlives its batch, and a rollback also undoes the `CREATE` |
+| Load SQL file names | — | S1 and S2 are separate files (`00_lock_extraction_shared.sql`, `01_lock_watermark.sql`) executed separately | S2 must never run after S1 returned false |
+| `lock_timeout` on the work connection | `SET LOCAL lock_timeout '30s'` | `set_config('lock_timeout', '30s', true)` right after S1 | Same effect (transaction-local), parameterised |
+| Extra existing-test updates | Only the listed tests | Also `test_warehouse_schema.py`: constraint count 43 → 44 and `batch_id` test using a real (rolled-back) batch row, plus a new FK-violation test | Direct consequence of the approved FK (P5-05) |
+| Unit test file name | — | `tests/unit/test_load_rules.py` | `test_load_warehouse.py` would clash with the integration file of the same name (pytest import mismatch) |
+| Fact counts on a failed load | Not specified | `load_log` records `rows_clean` on failure; fact and dimension counts only on `SUCCESS` | A rolled-back load wrote nothing; the attempted counts are in the check details |
+
+### Limitations
+
+- Local Windows verification of Phase 5 is pending, and the **first production load has not been run** (see *Local steps* below; back up first).
+- One source format (Superstore); multi-source loads would share `fact_sales.source_row_id`, which is unique across sources.
+- Batch splitting (initial + monthly batches) and file archiving are still deferred (P5-14).
+- After an orphaned `RUNNING` batch the loader refuses until an extraction run marks it `FAILED` (by design: nothing is skipped).
+- The cloud test database still holds the two batches from Claude's first manual Phase 4 run (cloud only).
+
+### Local steps (for you; not run by Claude)
+
+1. `python -m src.database.init_db --test` then `python -m src.database.verify_schema --test` (expect `Load objects PASSED`).
+2. `python -m pytest -v` (expect **602 passed** on `sales_warehouse_test`).
+3. Back up the main database to `D:\postgres-sales-data-warehouse\backups\` ([environment_setup.md](docs/environment_setup.md) §6.2).
+4. Only then: `python -m src.database.init_db`, `python -m src.database.verify_schema`, `python -m src.etl.load_warehouse --list`, `python -m src.etl.load_warehouse`.
 
 ---
 
@@ -479,3 +575,4 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | 2026-12-26 | 4 | **Phase 4 locally verified** on Windows 11 / PostgreSQL 17.12 (reported by you): `init_db` + `verify_schema` PASSED (test and main), real CSV extraction SUCCESS (9,994 valid, 0 rejected), identical re-run SKIPPED; full pytest suite not re-run locally. Documentation corrected (W01 → DQ-06 reference, raw-staging wording, R12/T-10 wording). No code, SQL, test or configuration changes |
 | 2026-12-26 | 4 | Read-only implementation audit: no critical defects; M1–M4 and L4 approved and fixed (exit-code handling, conditional batch finalisation, 16 new tests, append-only and SQL-comment wording). Cloud: 389/389 passed |
 | 2026-12-26 | 4 | Post-fix review approved with minor recommendations. **Audit fixes locally verified** (reported by you): `init_db --test` + `verify_schema --test` PASSED, `pytest -v` 389 passed in 670.43 s, `git diff --check` clean. Test counts in the docs updated to 389. Not yet committed |
+| 2026-12-27 | 5 | Phase 5 implemented (approved final design P5-01…P5-16): load DDL (4 scripts), load SQL (11) and load checks (10), `src/etl` loader modules and CLI, `verify_load`, P5-12 cleanup, 213 new tests (602 total); docs updated. Cloud-verified (602/602 ×2, real-file load with exact totals); local pending; first production load not run; not committed |

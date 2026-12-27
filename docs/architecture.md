@@ -1,6 +1,6 @@
 # Warehouse Architecture
 
-**Phase:** 1 – Design, updated through Phase 4. Components marked as implemented exist and are verified in the cloud and locally (environment, database setup, star schema, extraction and staging); everything else, such as the warehouse load, is **planned**.
+**Phase:** 1 – Design, updated through Phase 5. Components marked as implemented exist: environment, database setup, star schema, extraction and staging are verified in the cloud and locally; the warehouse load (Phase 5) is verified in the cloud, and its local verification is pending. Everything else, such as batch splitting, archiving and analytics, is **planned**.
 
 ---
 
@@ -33,7 +33,7 @@ flowchart LR
         Q["sql/analytics/<br/>BR-01 … BR-15 queries"]
     end
 
-    CTL[("audit schema<br/>batch_log · watermark<br/>dq_results")]
+    CTL[("audit schema<br/>batch_log · dq_results<br/>load_log · watermark")]
 
     INC -->|Python + psycopg COPY| SR
     SR -->|SQL cast and cleanse| SC
@@ -90,7 +90,7 @@ flowchart LR
 |---|---|
 | Tables | 5 dimensions + `fact_sales` ([data_model.md](data_model.md)) |
 | Responsibility | Store conformed, historical, query-ready data with full referential integrity |
-| Load method | Dimensions first, then fact. `INSERT … ON CONFLICT … DO UPDATE` on business keys |
+| Load method | ✅ Phase 5 (`python -m src.etl.load_warehouse`): dimensions first, then fact. `INSERT … ON CONFLICT … DO UPDATE` on business keys; one extraction batch at a time, in strict batch order |
 | Integrity | Primary keys, foreign keys, unique business keys, CHECK constraints, "unknown" members |
 | Transactions | Dimension + fact loads for one batch commit **atomically**: a failed batch leaves the warehouse unchanged |
 
@@ -106,8 +106,10 @@ flowchart LR
 
 | Table | Purpose |
 |---|---|
-| `audit.batch_log` ✅ Phase 4 | One row per batch: file name, checksum, header, status (`RUNNING`/`SUCCESS`/`FAILED`/`SKIPPED`), row counts (read, staged, valid, rejected; inserted/updated/unchanged reserved for the warehouse load), timings, error message |
-| `audit.watermark` | High-water mark per source: last successfully loaded `order_date` and batch ID (warehouse-load phase) |
+| `audit.batch_log` ✅ Phase 4 | One row per batch: file name, checksum, header, status (`RUNNING`/`SUCCESS`/`FAILED`/`SKIPPED`), row counts (read, staged, valid, rejected; inserted/updated/unchanged reserved and left NULL, P5-02), timings, error message |
+| `audit.load_log` ✅ Phase 5 | One row per load attempt of one batch: status, reprocess flag, fact and dimension counts, error message |
+| `audit.load_check_results` ✅ Phase 5 | Result of every load check (L01–L10) per load |
+| `audit.watermark` ✅ Phase 5 | Per source: last loaded batch, the load that moved it, and the latest loaded `order_date` |
 | `audit.rejected_rows` ✅ Phase 4 | Rejected records with the failed rule, column and original value |
 | `audit.dq_results` ✅ Phase 4 | Result of every data quality check per batch (code, name, severity, status, affected count, JSON details) |
 
@@ -134,7 +136,10 @@ flowchart TD
 ```
 
 1. **File level:** a checksum registry in `audit.batch_log` stops the same file from being processed twice.
-2. **Row level:** UPSERT on business keys means overlapping or re-delivered rows update rather than duplicate. The watermark limits processing to new data, plus a configurable look-back window for late-arriving lines.
+2. **Row level:** UPSERT on business keys means overlapping or re-delivered rows update rather than duplicate.
+3. **Batch level (Phase 5):** extraction and loading are separate commands. The loader takes `SUCCESS` batches in strict ascending order, never skips one, and records its progress in `audit.watermark`. Every clean row of a batch is processed; rows older than the watermark's last order date minus the look-back window are flagged as late-arriving (warning), not dropped.
+
+The diagram above is the Phase 1 single-pipeline design; as implemented, the steps up to "Blocking DQ checks" belong to `extract_stage` and the steps from "UPSERT dimensions" to "Advance watermark" to `load_warehouse`, each with its own transaction.
 
 Full details: [etl_strategy.md](etl_strategy.md).
 
@@ -149,7 +154,7 @@ Full details: [etl_strategy.md](etl_strategy.md).
 
 Both environments run the **same code**. Differences are isolated in configuration (`.env`): host, port, database name, user and password. Paths are built with `pathlib` so they work on both Windows and Linux. Setup steps: [environment_setup.md](environment_setup.md).
 
-### 4.1 Database layout (Phase 2 schemas, Phase 3 star schema, Phase 4 staging and audit)
+### 4.1 Database layout (Phase 2 schemas, Phase 3 star schema, Phase 4 staging and audit, Phase 5 load tables)
 
 | Object | Name | Purpose | Created in |
 |---|---|---|---|
@@ -161,9 +166,10 @@ Both environments run the **same code**. Differences are isolated in configurati
 | Reference data | 1,826 `dim_date` rows; one Unknown member (key `-1`) in each non-date dimension | Seeded by DDL scripts 07–08 | Phase 3 |
 | Tables | `staging.stg_sales_raw`, `staging.stg_sales_clean`, `audit.batch_log`, `audit.rejected_rows`, `audit.dq_results` | Extraction and staging ([data_model.md](data_model.md) §8) | Phase 4 |
 | View, functions | `staging.v_stg_sales_raw_fields`; `staging.try_parse_int`, `try_parse_decimal4`, `try_parse_mdy_date` | Typed, trimmed access to raw records | Phase 4 |
+| Tables | `audit.load_log`, `audit.load_check_results`, `audit.watermark`; FK `fact_sales.batch_id` → `audit.batch_log` | Warehouse load ([data_model.md](data_model.md) §8.7) | Phase 5 |
 | Test database | `sales_warehouse_test` | Integration tests only (name must end with `_test`) | Phase 2 |
 
-Source data reaches **staging only** (Phase 4): `fact_sales` stays empty until the warehouse-load phase.
+Source data reaches staging through `extract_stage` (Phase 4) and the star schema through `load_warehouse` (Phase 5). The first production load into the main database is a separate, manual step ([environment_setup.md](environment_setup.md)).
 
 ### 4.2 Database access components
 
@@ -176,8 +182,10 @@ flowchart LR
     CON --> CHK["check_connection.py<br/>version, database, schemas"]
     CON --> VER["verify_schema.py<br/>tables, columns, constraints,<br/>indexes, seed data, ETL objects"]
     CON --> EXT["etl/extract_stage.py<br/>file checks, COPY, rules,<br/>reconciliation, batch log"]
-    SQL["sql/setup/*.sql<br/>sql/ddl/warehouse/*.sql<br/>sql/ddl/audit|staging/*.sql"] --> INIT
+    CON --> LOAD["etl/load_warehouse.py<br/>admission, dimensions, facts,<br/>checks L01-L10, watermark"]
+    SQL["sql/setup/*.sql<br/>sql/ddl/warehouse/*.sql<br/>sql/ddl/audit|staging|load/*.sql"] --> INIT
     TQ["sql/transform/*.sql<br/>sql/quality/*.sql"] --> EXT
+    LQ["sql/load/*.sql<br/>sql/load_quality/*.sql"] --> LOAD
     SPEC["schema_spec.py<br/>expected structure"] --> VER
 ```
 
@@ -189,7 +197,7 @@ flowchart LR
 
 ## 5. Planned Project Structure
 
-> ✅ = exists now (after Phase 4). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
+> ✅ = exists now (after Phase 5). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
 
 ```text
 D:\postgres-sales-data-warehouse\
@@ -210,18 +218,21 @@ D:\postgres-sales-data-warehouse\
 │   ├── ddl\warehouse\           ✅ 01–06 tables/constraints/indexes, 07 Unknown members, 08 dim_date
 │   ├── ddl\audit\               ✅ batch_log, rejected_rows, dq_results
 │   ├── ddl\staging\             ✅ stg_sales_raw, typed view + parse functions, stg_sales_clean
+│   ├── ddl\load\                ✅ load_log, load_check_results, watermark, fact_sales.batch_id FK
 │   ├── transform\               ✅ R01–R13 rejections, clean load (insert-only)
-│   ├── load\                    # dimension and fact UPSERTs
+│   ├── load\                    ✅ admission (locks, state), dimension and fact UPSERTs, watermark
+│   ├── load_quality\            ✅ L01–L10 load checks (read-only)
 │   ├── quality\                 ✅ B01–B04, W01–W05, I01–I04 (read-only)
 │   └── analytics\               # BR-01 … BR-15 queries
 ├── src\                         ✅ Python package
 │   ├── logging_config.py        ✅ shared logging setup
 │   ├── database\                ✅ config, connection, init_db, check_connection, schema_spec, verify_schema
-│   └── etl\                     ✅ source_spec, source_file, batch_log, staging_loader, validation, extract_stage
+│   └── etl\                     ✅ source_spec, source_file, batch_log, staging_loader, validation, extract_stage;
+│                                   load_spec, load_log, warehouse_loader, load_checks, load_warehouse (Phase 5)
 ├── tests\                       ✅ unit\ (no DB) and integration\ (dedicated *_test DB only)
 ├── config\                      # non-secret config files, if ever needed
 ├── scripts\                     # one-off utilities (e.g. batch file splitter)
-├── logs\                        ✅ rotating log files, e.g. extract_stage.log (git-ignored)
+├── logs\                        ✅ rotating log files: extract_stage.log, load_warehouse.log (git-ignored)
 └── .venv\                       # created on each machine; never copied (git-ignored)
 ```
 

@@ -189,6 +189,7 @@ def test_main_mismatch_and_success(tmp_path, monkeypatch, caplog):
     env = str(_env_file(tmp_path, monkeypatch))
     monkeypatch.setattr(vs, "database_connection", _dummy_connection)
     monkeypatch.setattr(vs, "verify_etl", lambda conn: [])
+    monkeypatch.setattr(vs, "verify_load", lambda conn: [])
     monkeypatch.setattr(vs, "verify_warehouse", lambda conn: ["missing table warehouse.fact_sales"])
     assert vs.main(["--env-file", env]) == vs.EXIT_MISMATCH
     assert "MISMATCH: missing table warehouse.fact_sales" in caplog.text
@@ -201,3 +202,12 @@ def test_main_mismatch_and_success(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(vs, "verify_etl", lambda conn: ["missing table audit.batch_log"])
     assert vs.main(["--env-file", env]) == vs.EXIT_MISMATCH
     assert "MISMATCH: missing table audit.batch_log" in caplog.text
+
+    monkeypatch.setattr(vs, "verify_etl", lambda conn: [])
+    monkeypatch.setattr(vs, "verify_load", lambda conn: ["missing table audit.watermark"])
+    assert vs.main(["--env-file", env]) == vs.EXIT_MISMATCH
+    assert "MISMATCH: missing table audit.watermark" in caplog.text
+
+    monkeypatch.setattr(vs, "verify_load", lambda conn: [])
+    assert vs.main(["--env-file", env]) == vs.EXIT_OK
+    assert "Load objects PASSED" in caplog.text

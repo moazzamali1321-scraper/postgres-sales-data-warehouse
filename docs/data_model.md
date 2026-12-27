@@ -1,6 +1,6 @@
 # Data Model – Star Schema
 
-**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25).
+**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25). Load tables and the `fact_sales.batch_id` foreign key (§8.7) implemented in Phase 5 (2026-12-27).
 **Target schema:** `warehouse` (PostgreSQL)
 **DDL:** [`sql/ddl/warehouse/`](../sql/ddl/warehouse/) · **Machine-readable spec:** [`src/database/schema_spec.py`](../src/database/schema_spec.py) · **Check:** `python -m src.database.verify_schema`
 
@@ -55,7 +55,7 @@ erDiagram
         numeric gross_sales_amount "generated"
         numeric discount_amount "generated"
         numeric cost_amount "generated"
-        bigint batch_id "nullable, no FK yet"
+        bigint batch_id "nullable, FK audit.batch_log"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -245,7 +245,7 @@ How `-1` gets into a `GENERATED ALWAYS` column without weakening it:
 | `gross_sales_amount` | numeric(14,4) | **generated**: `ROUND(sales_amount / NULLIF(1 - discount_rate, 0), 4)` |
 | `discount_amount` | numeric(14,4) | **generated**: `ROUND(sales_amount / NULLIF(1 - discount_rate, 0) - sales_amount, 4)` |
 | `cost_amount` | numeric(14,4) | **generated**: `sales_amount - profit_amount` |
-| `batch_id` | bigint, nullable | lineage. **No FK yet** (D2): added when `audit.batch_log` exists |
+| `batch_id` | bigint, nullable | lineage: the extraction batch that last **changed** the fact; unchanged facts keep their earlier batch. FK `fk_fact_sales_batch` → `audit.batch_log` (D2, added in Phase 5 by `sql/ddl/load/04_fact_sales_batch_fk.sql`; created `NOT VALID`, then validated) |
 | `created_at`, `updated_at` | timestamptz | audit (`created_at` = first load time; replaces the Phase 1 name `loaded_at`) |
 
 **Constraints:**
@@ -283,6 +283,7 @@ How `-1` gets into a `GENERATED ALWAYS` column without weakening it:
 | `fact_sales.product_key` | `dim_product.product_key` | many-to-one | `fk_fact_sales_product` |
 | `fact_sales.location_key` | `dim_location.location_key` | many-to-one | `fk_fact_sales_location` |
 | `fact_sales.ship_mode_key` | `dim_ship_mode.ship_mode_key` | many-to-one | `fk_fact_sales_ship_mode` |
+| `fact_sales.batch_id` | `audit.batch_log.batch_id` | many-to-one, nullable (lineage, outside the star) | `fk_fact_sales_batch` (Phase 5) |
 
 Dimensions never join to each other directly. All analysis goes through the fact, which keeps the star schema shape.
 
@@ -290,7 +291,7 @@ Dimensions never join to each other directly. All analysis goes through the fact
 
 ## 6. Slowly Changing Dimensions
 
-- **Current choice: SCD Type 1** (overwrite in place, update `updated_at` in the ETL SQL).
+- **Current choice: SCD Type 1** (overwrite in place, update `updated_at` in the ETL SQL). Implemented in Phase 5: within one batch the attributes of the latest order win (ties: the later line in the file); attributes are rewritten only when they differ; the Unknown members (key −1) are never updated; overwrites are reported by load check L09 ([etl_strategy.md](etl_strategy.md) §5).
 - **Why not Type 2 yet:** profiling found no attribute changes over time. Each customer has one name and one segment; each product has one category and one sub-category. Type 2 would add complexity with nothing to track.
 - **Extension point:** if a future batch changes an attribute, a dimension can move to Type 2 by adding `valid_from`, `valid_to` and `is_current` columns, without changing the fact grain.
 
@@ -378,11 +379,39 @@ One row per (batch, record, rule, column): `rule_code` (`R01`–`R13`), `column_
 
 `check_code` (`F01`…`I04`, unique per batch), `check_name`, `severity` (`BLOCKING`/`ROW`/`WARNING`/`INFO`), `status` (`PASS`/`FAIL`/`WARN`), `affected_count`, `details` (jsonb with examples and totals). The check catalogue is in [etl_strategy.md](etl_strategy.md) §9.1.
 
-### 8.7 Still planned
-
-| Object | Phase |
-|---|---|
-| `audit.watermark` | Warehouse load |
-| FK `fact_sales.batch_id` → `audit.batch_log` | Warehouse load (D2) |
-
 Object counts verified by `verify_schema`: 5 audit/staging tables, 33 primary/unique/check constraints, 4 foreign keys, 1 view, 3 functions.
+
+### 8.7 Load tables – implemented in Phase 5
+
+Created by `init_db` from `sql/ddl/load/01`–`04` (applied after the audit/staging DDL, idempotent) and checked by `verify_schema` ("Load objects PASSED"). They only reference `audit.batch_log` and each other.
+
+```mermaid
+erDiagram
+    BATCH_LOG ||--o{ LOAD_LOG : "batch_id"
+    LOAD_LOG ||--o{ LOAD_CHECK_RESULTS : "load_id"
+    BATCH_LOG |o--o{ WATERMARK : "last_loaded_batch_id"
+    LOAD_LOG |o--o{ WATERMARK : "last_load_id"
+    BATCH_LOG |o--o{ FACT_SALES : "batch_id"
+```
+
+**`audit.load_log`**: one row per load attempt of one extraction batch.
+
+| Column | Type | Notes |
+|---|---|---|
+| `load_id` | bigint identity | PK, `> 0` |
+| `batch_id` | bigint | FK `fk_load_log_batch` → `audit.batch_log` |
+| `source_name` | varchar(50) | |
+| `status` | varchar(10) | `RUNNING` / `SUCCESS` / `FAILED` / `SKIPPED` (CHECK); `finished_at` required unless RUNNING. Only a `RUNNING` load is finalised |
+| `reprocess` | boolean | true for `--reprocess` loads |
+| `rows_clean`, `facts_inserted`, `facts_updated`, `facts_unchanged`, `facts_stale` | integer, nullable | `>= 0`; fact counts are recorded only for `SUCCESS` |
+| `dimension_counts` | jsonb, nullable | object per dimension: rows in batch, inserted, updated, unchanged, written, examples |
+| `error_message` | text | at most 2,000 characters, password-scrubbed |
+| `started_at`, `finished_at`, `updated_at` | timestamptz | |
+
+Partial unique index `uq_load_log_batch_success (batch_id) WHERE status = 'SUCCESS' AND NOT reprocess`: at most one normal successful load per batch (reprocess loads may repeat). Index `ix_load_log_source_status (source_name, status)`.
+
+**`audit.load_check_results`**: one row per check per load (`L01`–`L10`, unique per load), same shape as `dq_results`: `check_code`, `check_name`, `severity` (`BLOCKING`/`WARNING`/`INFO`), `status` (`PASS`/`FAIL`/`WARN`), `affected_count`, `details`. FK `fk_load_check_results_load` → `audit.load_log`.
+
+**`audit.watermark`**: one row per source. `source_name` PK; `last_loaded_batch_id` (FK `fk_watermark_batch`) and `last_load_id` (FK `fk_watermark_load`), both NULL until the first load (CHECK `ck_watermark_ids`); `last_order_date` (latest order date loaded, used by the late-arriving rule); `updated_at`.
+
+Object counts verified by `verify_schema`: 3 load tables, 15 primary/unique/check constraints, 5 foreign keys (including `fk_fact_sales_batch`), 2 indexes.

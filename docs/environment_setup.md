@@ -75,6 +75,8 @@ This is the setup actually in use on your PC, reported on 2026-12-24 after runni
 | Phase 4: same command again (identical file) | ✅ `SKIPPED` |
 | Phase 4 audit fixes: `init_db --test` + `verify_schema --test` | ✅ PASSED (reported 2026-12-26; the main database was not re-initialised after the fixes) |
 | Phase 4: full `pytest` suite | ✅ **389 passed** in 670.43 s (0:11:10) on `sales_warehouse_test`, Python 3.13.5, after the audit fixes (cloud: 373/373 twice before the fixes, 389/389 after them) |
+| Phase 5: `init_db --test`, `verify_schema --test`, full `pytest` suite | ⏳ **Pending** (cloud: 602/602 twice) |
+| Phase 5: first production load (main `sales_warehouse`) | ⏳ **Not run.** Take a backup first (§6.2) |
 
 **Daily use with this setup:**
 
@@ -83,8 +85,10 @@ cd D:\postgres-sales-data-warehouse
 docker start sales-warehouse-db          # if it is not already running
 .\.venv\Scripts\Activate.ps1
 python -m src.database.check_connection  # expect: Connection check PASSED
-python -m src.database.verify_schema     # expect: Schema verification PASSED + ETL objects PASSED (Phase 4)
+python -m src.database.verify_schema     # expect: Schema verification PASSED + ETL objects PASSED + Load objects PASSED
 python -m src.etl.extract_stage          # Phase 4: stage the raw CSV (an identical re-run is SKIPPED)
+python -m src.etl.load_warehouse --list  # Phase 5: read-only status of batches, loads and the watermark
+python -m src.etl.load_warehouse         # Phase 5: load pending SUCCESS batches (back up first, §6.2)
 # ... work ...
 docker stop sales-warehouse-db           # optional, frees RAM
 ```
@@ -325,7 +329,7 @@ Both methods are **safe to run repeatedly**. They create only what is missing an
 python -m src.database.init_db
 ```
 
-This creates the `sales_warehouse` database (UTF-8) if it is missing, runs `sql/setup/02_create_schemas.sql`, then (since Phase 3) every `sql/ddl/warehouse/NN_*.sql` script in order (star schema tables, Unknown members, date dimension), and then (since Phase 4) the six audit and staging scripts in this fixed order: `audit/01_batch_log`, `staging/01_stg_sales_raw`, `staging/02_v_stg_sales_raw_fields`, `staging/03_stg_sales_clean`, `audit/02_rejected_rows`, `audit/03_dq_results`. Upgrading an existing Phase 3 database only adds the new objects; existing tables and data are not changed.
+This creates the `sales_warehouse` database (UTF-8) if it is missing, runs `sql/setup/02_create_schemas.sql`, then (since Phase 3) every `sql/ddl/warehouse/NN_*.sql` script in order (star schema tables, Unknown members, date dimension), then (since Phase 4) the six audit and staging scripts in this fixed order: `audit/01_batch_log`, `staging/01_stg_sales_raw`, `staging/02_v_stg_sales_raw_fields`, `staging/03_stg_sales_clean`, `audit/02_rejected_rows`, `audit/03_dq_results`, and then (since Phase 5) the four load scripts: `load/01_load_log`, `load/02_load_check_results`, `load/03_watermark`, `load/04_fact_sales_batch_fk`. Upgrading an existing database only adds the new objects; existing tables and data are not changed. The foreign key on `fact_sales.batch_id` is added `NOT VALID` and then validated, which fails only if a fact references a batch that does not exist (none can, as nothing has loaded facts before Phase 5).
 
 | Option | Effect |
 |---|---|
@@ -354,6 +358,11 @@ Get-ChildItem sql\ddl\warehouse\*.sql | Sort-Object Name | ForEach-Object {
 'staging\03_stg_sales_clean.sql','audit\02_rejected_rows.sql','audit\03_dq_results.sql' | ForEach-Object {
   Get-Content "sql\ddl\$_" | docker exec -i sales-warehouse-db psql -U postgres -d sales_warehouse -v ON_ERROR_STOP=1
 }
+
+# Phase 5 load DDL, after the Phase 4 scripts, in this order
+'load\01_load_log.sql','load\02_load_check_results.sql','load\03_watermark.sql','load\04_fact_sales_batch_fk.sql' | ForEach-Object {
+  Get-Content "sql\ddl\$_" | docker exec -i sales-warehouse-db psql -U postgres -d sales_warehouse -v ON_ERROR_STOP=1
+}
 ```
 
 | Script | Creates | Re-run behaviour |
@@ -365,6 +374,7 @@ Get-ChildItem sql\ddl\warehouse\*.sql | Sort-Object Name | ForEach-Object {
 | `sql/ddl/warehouse/07_seed_unknown_members.sql` | Key `-1` Unknown member in the four non-date dimensions | `ON CONFLICT DO NOTHING` |
 | `sql/ddl/warehouse/08_populate_dim_date.sql` | 1,826 dates, 2014-01-01 → 2018-12-31 | `ON CONFLICT (date_key) DO NOTHING` |
 | `sql/ddl/audit/*.sql`, `sql/ddl/staging/*.sql` (Phase 4) | `batch_log`, `rejected_rows`, `dq_results`, `stg_sales_raw`, `stg_sales_clean`, the typed view and 3 parse functions | `CREATE TABLE/INDEX IF NOT EXISTS`, `CREATE OR REPLACE VIEW/FUNCTION` |
+| `sql/ddl/load/*.sql` (Phase 5) | `load_log`, `load_check_results`, `watermark`, FK `fk_fact_sales_batch` | `CREATE TABLE/INDEX IF NOT EXISTS`; the FK is added only if missing, then validated (no-op when valid) |
 
 **Minimum PostgreSQL version from Phase 4: 15** (`UNIQUE NULLS NOT DISTINCT` on `audit.rejected_rows`). Your 17.12 qualifies.
 
@@ -394,7 +404,54 @@ python -m src.etl.extract_stage --test      # same, against sales_warehouse_test
 | 4 | Unexpected runtime or database error (also before a batch exists, e.g. audit tables missing). Nothing was staged; an existing batch is marked `FAILED` whenever it can still be updated (otherwise the next run marks it `FAILED` as abandoned). Set `LOG_LEVEL=DEBUG` to log the full traceback |
 | 5 | Another extraction is running; nothing was written |
 
-The source file is only read, never changed. Nothing is written to the `warehouse` schema. Results: `audit.batch_log`, `audit.dq_results`, `audit.rejected_rows`. `ETL_MAX_REJECT_PCT` (default 5) sets the B03 threshold.
+The source file is only read, never changed. Nothing is written to the `warehouse` schema. Results: `audit.batch_log`, `audit.dq_results`, `audit.rejected_rows`. `ETL_MAX_REJECT_PCT` (default 5) sets the B03 threshold. Since Phase 5, exit code 5 can also mean that a **warehouse load** is running (the loader holds the extraction key in shared mode); retry when it has finished.
+
+#### 6.2 Warehouse load (Phase 5)
+
+```powershell
+python -m src.etl.load_warehouse --list                    # read-only: batches, their loads, the watermark
+python -m src.etl.load_warehouse                           # load every pending SUCCESS batch, in batch order
+python -m src.etl.load_warehouse                           # run again: nothing to load, exit 0
+python -m src.etl.load_warehouse --batch-id 7              # load batch 7 only if it is the next one
+python -m src.etl.load_warehouse --reprocess --batch-id 7  # re-apply the latest loaded batch (7)
+python -m src.etl.load_warehouse --test                    # same, against sales_warehouse_test
+```
+
+| Option | Effect |
+|---|---|
+| `--batch-id N` | Load exactly batch N. Refused (exit 3) unless N is the lowest pending batch; exit 0 if it is already loaded |
+| `--reprocess` | With `--batch-id N`: re-apply the latest loaded batch (N must equal the watermark batch). Repairs drifted facts; unchanged facts keep their lineage |
+| `--list` | Read-only status; takes no locks; cannot be combined with the options above |
+| `--test` | Use `TEST_DB_*` settings |
+| `--log-file PATH` | Log file (default `logs\load_warehouse.log`) |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Loaded, nothing to load, or the requested batch is already loaded |
+| 1 | Configuration error (including an invalid `ETL_LOOKBACK_DAYS`, `--reprocess` without `--batch-id`, a bad `--batch-id`) |
+| 2 | Could not connect |
+| 3 | Refused (batch order, status, source, anomaly, orphaned `RUNNING` batch) or a blocking load check failed; the batch's changes were rolled back and the load is `FAILED` |
+| 4 | Unexpected error (including a statement timeout); changes rolled back, the load is `FAILED` when it can still be updated |
+| 5 | Retry later: another load or an extraction is running, or a lock timeout, deadlock or serialization failure |
+
+Results: `warehouse.*` (dimensions and `fact_sales`), `audit.load_log`, `audit.load_check_results`, `audit.watermark`. `ETL_LOOKBACK_DAYS` (integer 0–3650, default 7) sets the late-arriving threshold (check L08, warning). Rules: [etl_strategy.md](etl_strategy.md) §5–§7 and §9.2.
+
+**Expected result of the first load of the real file** (cloud): 9,994 facts inserted; 793 customers, 1,894 products, 632 locations and 4 ship modes added (794 / 1,895 / 633 / 5 rows with the Unknown members); sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, 5,009 orders; all 10 checks `PASS`; watermark `last_order_date` 2017-12-30.
+
+**Before the first production load: back up the main database to the D drive.** The load commits into `sales_warehouse`; a backup lets you return to the pre-load state.
+
+```powershell
+New-Item -ItemType Directory -Force D:\postgres-sales-data-warehouse\backups | Out-Null
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+$name  = "sales_warehouse_pre_phase5_$stamp.dump"
+docker exec sales-warehouse-db pg_dump -U postgres -d sales_warehouse -Fc -f /tmp/$name
+docker exec sales-warehouse-db pg_restore --list /tmp/$name | Select-Object -First 15   # readable? (changes nothing)
+docker cp sales-warehouse-db:/tmp/$name D:\postgres-sales-data-warehouse\backups\$name
+docker exec sales-warehouse-db rm /tmp/$name                                            # the temporary copy only
+Get-Item D:\postgres-sales-data-warehouse\backups\$name                                  # size > 0
+```
+
+The dump file stays on the D drive (`backups\`, git-ignored). Restoring it would replace the database contents, so treat a restore as a separate, deliberate decision.
 
 **Known limitation:** `CREATE TABLE IF NOT EXISTS` does not change an existing table whose definition differs. `verify_schema` (§7.1) detects such drift. Future structural changes will ship as new numbered `ALTER` scripts.
 
@@ -416,7 +473,7 @@ It loads `.env`, connects, runs `SELECT version();` and `SELECT current_database
 
 `echo $LASTEXITCODE` shows the code after the command finishes.
 
-#### 7.1 Schema verification (Phase 3, extended in Phase 4)
+#### 7.1 Schema verification (Phase 3, extended in Phases 4 and 5)
 
 ```powershell
 python -m src.database.verify_schema          # main database
@@ -428,7 +485,8 @@ Read-only. It compares the live `warehouse` schema with `src/database/schema_spe
 - the 37 primary/unique/check constraints, 6 foreign keys and 7 secondary indexes;
 - exactly one Unknown member per non-date dimension;
 - 1,826 contiguous `dim_date` rows;
-- (Phase 4) the 5 audit/staging tables with 33 constraints, 4 foreign keys and their indexes, the view `staging.v_stg_sales_raw_fields` and the 3 parse functions (`ETL objects PASSED`).
+- (Phase 4) the 5 audit/staging tables with 33 constraints, 4 foreign keys and their indexes, the view `staging.v_stg_sales_raw_fields` and the 3 parse functions (`ETL objects PASSED`);
+- (Phase 5) the 3 load tables with 15 constraints, 5 foreign keys (including the validated `fk_fact_sales_batch`) and 2 indexes (`Load objects PASSED`).
 
 It then prints the row count per table.
 
@@ -459,17 +517,18 @@ pytest -v
 - They **refuse to run** if `TEST_DB_NAME` does not end in `_test`, so they can never touch `sales_warehouse`.
 - They create the test database, schemas, warehouse, staging and audit tables if missing, and never drop anything.
 - Row-level tests (constraint and generated-column behaviour) run inside transactions that are **rolled back**, so the test database keeps only the seed data.
-- Phase 4 extraction tests must commit. Every batch they create is recorded the moment its `RUNNING` row exists, and at the end of the session `tests/integration/cleanup.py` removes **only those batches**, after three checks: the configured name ends with `_test`, it is not `DB_NAME`, and the live `current_database()` ends with `_test`. This is the only code in the project that removes rows; it is never used by `src/`.
+- Phase 4 extraction tests must commit. Every batch they create is recorded the moment its `RUNNING` row exists, and at the end of the session `tests/integration/cleanup.py` removes **only those batches** (and, since Phase 5, their load rows and facts first), after three checks: the configured name ends with `_test`, it is not `DB_NAME`, and the live `current_database()` ends with `_test`. This is the only code in the project that removes rows; it is never used by `src/`.
+- Phase 5 load tests use a unique source name per test (`t5_…`) and, behind the same three checks, remove after each test the loads, facts and test-source watermarks they created, plus dimension rows created during the test that no fact references (never the Unknown members). Concurrency tests use threads and `pg_terminate_backend` on their own connections.
 - Temporary test files go to `.pytest_tmp\` inside the project (git-ignored), not to the C drive.
 - The full extraction tests need `data\raw\superstore_raw.csv`; without it those tests are skipped.
 
-**Expected counts (Phase 4 including the audit fixes; cloud verification on 2026-12-26, full-suite count confirmed on your PC the same day):**
+**Expected counts (Phase 5; cloud verification on 2026-12-27, not yet confirmed on your PC):**
 
 | Command | Expected result |
 |---|---|
-| `pytest -m "not integration"` | 273 passed, 116 deselected |
-| `pytest -v` without `TEST_DB_NAME` | 274 passed, 115 skipped (one integration-folder test needs no database) |
-| `pytest -v` with `TEST_DB_NAME=sales_warehouse_test` | **389 passed** (about 2 minutes in the cloud; 11 min 10 s on your PC) |
+| `pytest -m "not integration"` | 435 passed, 167 deselected |
+| `pytest -v` without `TEST_DB_NAME` | 436 passed, 166 skipped (one integration-folder test needs no database) |
+| `pytest -v` with `TEST_DB_NAME=sales_warehouse_test` | **602 passed** (about 2.5–3 minutes in the cloud; Phase 4's 389 tests took 11 min 10 s on your PC, so expect longer) |
 
 ### 9. Troubleshooting
 
@@ -492,7 +551,13 @@ pytest -v
 | `verify_schema` reports `missing table audit.…` / `staging.…` | Phase 4 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
 | `extract_stage` exits 3 with `F02 …` | `superstore_raw.csv.sha256` does not match the file (file changed or wrong copy) | Restore the original file; never edit the raw CSV |
 | `extract_stage` exits 3 with `F01 … cannot be read` | The CSV may be locked by another program (for example open in Excel) | Close it **without saving**, then re-run |
-| `extract_stage` exits 5 | Another extraction is running (or a session still holds the lock) | Wait for it to finish; the lock is released when its connection closes |
+| `extract_stage` exits 5 | Another extraction is running, **or a warehouse load is running** (Phase 5), or a session still holds the lock | Wait for it to finish; the lock is released when its connection closes |
+| `load_warehouse` exits 5 | Another load or an extraction is running, or a lock timed out | Wait and re-run; nothing was committed for the batch in progress |
+| `load_warehouse` exits 3 with `is still RUNNING … orphaned` | An extraction ended without finishing its batch | Run `python -m src.etl.extract_stage` (it marks abandoned batches `FAILED`; an identical file is then `SKIPPED`), then re-run the load |
+| `load_warehouse` exits 3 with `is not next` | `--batch-id` named a batch that is not the lowest pending one | Load the earlier batch first, or run without `--batch-id` |
+| `load_warehouse` exits 3 with `Blocking load check(s) failed: L0x …` | The batch failed a load check; nothing was committed | Inspect `audit.load_check_results` for that load (`details` has examples), fix the cause, re-run |
+| `load_warehouse` exits 1 with `ETL_LOOKBACK_DAYS …` | Not a whole number from 0 to 3650 | Fix `.env` |
+| `verify_schema` reports `missing table audit.load_log` / `watermark` | Phase 5 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
 | `extract_stage` exits 4 with `UndefinedTable … audit.batch_log` | Phase 4 DDL not applied to this database | `python -m src.database.init_db` (or `--test`), then `verify_schema` |
 | `verify_schema` reports a type or constraint `MISMATCH` on an existing table | Table was created earlier with a different definition (`IF NOT EXISTS` doesn't alter it) | Report the output; a numbered `ALTER` script is the fix, never a manual drop |
 | `cannot insert a non-DEFAULT value into column …` | Writing to an identity key or a generated measure | Omit that column; PostgreSQL fills it |

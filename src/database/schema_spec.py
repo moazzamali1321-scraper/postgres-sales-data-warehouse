@@ -365,3 +365,86 @@ ETL_FUNCTIONS: tuple[str, ...] = (
 )
 
 ETL_SCHEMAS: tuple[str, ...] = ("audit", "staging")
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: warehouse-load objects (sql/ddl/load), checked by verify_load
+# ---------------------------------------------------------------------------
+
+LOAD_TABLE_COLUMNS: dict[str, list[ColumnSpec]] = {
+    "audit.load_log": [
+        ColumnSpec("load_id", "bigint", identity=True),
+        ColumnSpec("batch_id", "bigint"),
+        ColumnSpec("source_name", "character varying(50)"),
+        ColumnSpec("status", "character varying(10)", default="'RUNNING'::character varying"),
+        ColumnSpec("reprocess", "boolean", default="false"),
+        ColumnSpec("rows_clean", "integer", not_null=False),
+        ColumnSpec("facts_inserted", "integer", not_null=False),
+        ColumnSpec("facts_updated", "integer", not_null=False),
+        ColumnSpec("facts_unchanged", "integer", not_null=False),
+        ColumnSpec("facts_stale", "integer", not_null=False),
+        ColumnSpec("dimension_counts", "jsonb", not_null=False),
+        ColumnSpec("error_message", "text", not_null=False),
+        ColumnSpec("started_at", _TS, default="now()"),
+        ColumnSpec("finished_at", _TS, not_null=False),
+        ColumnSpec("updated_at", _TS, default="now()"),
+    ],
+    "audit.load_check_results": [
+        ColumnSpec("load_check_id", "bigint", identity=True),
+        ColumnSpec("load_id", "bigint"),
+        ColumnSpec("check_code", "character varying(10)"),
+        ColumnSpec("check_name", "character varying(200)"),
+        ColumnSpec("severity", "character varying(10)"),
+        ColumnSpec("status", "character varying(4)"),
+        ColumnSpec("affected_count", "bigint", default="0"),
+        ColumnSpec("details", "jsonb", not_null=False),
+        ColumnSpec("checked_at", _TS, default="now()"),
+    ],
+    "audit.watermark": [
+        ColumnSpec("source_name", "character varying(50)"),
+        ColumnSpec("last_loaded_batch_id", "bigint", not_null=False),
+        ColumnSpec("last_load_id", "bigint", not_null=False),
+        ColumnSpec("last_order_date", "date", not_null=False),
+        ColumnSpec("updated_at", _TS, default="now()"),
+    ],
+}
+
+LOAD_TABLE_CONSTRAINTS: dict[str, dict[str, str]] = {
+    "audit.load_log": {
+        "pk_load_log": "p",
+        "ck_load_log_key": "c",
+        "ck_load_log_status": "c",
+        "ck_load_log_finished": "c",
+        "ck_load_log_counts": "c",
+        "ck_load_log_dimension_counts": "c",
+    },
+    "audit.load_check_results": {
+        "pk_load_check_results": "p",
+        "ck_load_check_results_key": "c",
+        "uq_load_check_results_check": "u",
+        "ck_load_check_results_check_code": "c",
+        "ck_load_check_results_severity": "c",
+        "ck_load_check_results_status": "c",
+        "ck_load_check_results_affected": "c",
+    },
+    "audit.watermark": {
+        "pk_watermark": "p",
+        "ck_watermark_ids": "c",
+    },
+}
+
+# name -> (table, columns, referenced table, referenced columns); includes the
+# deferred fact_sales.batch_id foreign key (decision D2 / P5-05).
+LOAD_FOREIGN_KEYS: dict[str, tuple[str, tuple[str, ...], str, tuple[str, ...]]] = {
+    "fk_load_log_batch": ("audit.load_log", ("batch_id",), "audit.batch_log", ("batch_id",)),
+    "fk_load_check_results_load": ("audit.load_check_results", ("load_id",), "audit.load_log", ("load_id",)),
+    "fk_watermark_batch": ("audit.watermark", ("last_loaded_batch_id",), "audit.batch_log", ("batch_id",)),
+    "fk_watermark_load": ("audit.watermark", ("last_load_id",), "audit.load_log", ("load_id",)),
+    "fk_fact_sales_batch": ("warehouse.fact_sales", ("batch_id",), "audit.batch_log", ("batch_id",)),
+}
+
+# Indexes that back no constraint: name -> (table, unique, partial)
+LOAD_INDEXES: dict[str, tuple[str, bool, bool]] = {
+    "uq_load_log_batch_success": ("audit.load_log", True, True),
+    "ix_load_log_source_status": ("audit.load_log", False, False),
+}

@@ -2,10 +2,10 @@
 
 A data engineering portfolio project that builds a **star-schema sales data warehouse** in PostgreSQL. It has a Python-orchestrated ETL pipeline, **incremental loading**, UPSERT-based deduplication, data quality checks, reconciliation and pytest coverage.
 
-> **Current status: Phase 4 (data extraction & staging) is complete: verified in the cloud and on local Windows 11.**
-> Available now: validated configuration and connection module; idempotent setup of the database, schemas, the **star schema** (5 dimensions + `fact_sales`) and the **staging and audit tables**; an **extraction command** that stages every raw CSV record with its decoded field values unchanged (JSONB arrays), applies 7 file checks, 13 row rules and 4 blocking reconciliation checks (including exact totals), and logs every batch; verification commands; 389 pytest tests.
-> Source data reaches **staging only**: the warehouse tables stay empty until the warehouse-load phase.
-> Verified: Phases 2 and 3 in the **cloud** and on **local Windows 11** (PostgreSQL 17.12 in Docker, reported by the project owner; Phase 3 at commit `97dc117`). Phase 4 in the **cloud** (PostgreSQL 16.16: 373/373 tests ×2 before the audit fixes, 389/389 after them) and on **local Windows 11** (PostgreSQL 17.12, reported by the project owner: database setup and schema verification passed on the test and main databases, real CSV extraction succeeded with 9,994 valid and 0 rejected records, identical re-run skipped). After the approved audit fixes, the full suite also passed locally: **389/389** on `sales_warehouse_test` (Python 3.13.5), with `init_db --test` and `verify_schema --test` passing.
+> **Current status: Phase 5 (warehouse loading) is implemented and verified in the cloud; local Windows verification is pending.** The first production load into the main database has **not** been run yet.
+> Available now: validated configuration and connection module; idempotent setup of the database, schemas, the **star schema** (5 dimensions + `fact_sales`), the **staging and audit tables** and the **load tables**; an **extraction command** that stages every raw CSV record with its decoded field values unchanged (JSONB arrays), applies 7 file checks, 13 row rules and 4 blocking reconciliation checks (including exact totals), and logs every batch; a **warehouse-load command** that moves successful batches into the star schema in strict order (Type 1 dimensions, fact UPSERT with lineage, watermark, 10 load checks, safe concurrency with extraction); verification commands; 602 pytest tests.
+> Phase 5 in the **cloud** (PostgreSQL 16.16): 602/602 tests, twice; the real file loads 9,994 facts with exact totals.
+> Verified (earlier phases): Phases 2 and 3 in the **cloud** and on **local Windows 11** (PostgreSQL 17.12 in Docker, reported by the project owner; Phase 3 at commit `97dc117`). Phase 4 in the **cloud** (PostgreSQL 16.16: 373/373 tests ×2 before the audit fixes, 389/389 after them) and on **local Windows 11** (PostgreSQL 17.12, reported by the project owner: database setup and schema verification passed on the test and main databases, real CSV extraction succeeded with 9,994 valid and 0 rejected records, identical re-run skipped). After the approved audit fixes, the full suite also passed locally: **389/389** on `sales_warehouse_test` (Python 3.13.5), with `init_db --test` and `verify_schema --test` passing.
 
 ---
 
@@ -37,7 +37,7 @@ flowchart LR
     B -->|SQL cleanse + validate| C[staging<br/>clean typed]
     C -->|UPSERT| D[warehouse<br/>star schema]
     D --> E[Analytical SQL]
-    F[(audit<br/>batch log · watermark · DQ)] -.-> B
+    F[(audit<br/>batch log · DQ · load log · watermark)] -.-> B
     F -.-> D
 ```
 
@@ -65,11 +65,15 @@ Implemented (Phase 4, extraction and staging):
 - Duplicate Row IDs (rule R12): only the latest occurrence in the file (highest `source_record_no`) can be loaded, and only if valid; every earlier one is rejected and listed
 - One transaction per batch; failures roll back and are still logged. File-level idempotency (identical file → `SKIPPED`, `--force` to reload); advisory lock against concurrent runs
 
-Planned (warehouse load):
+Implemented (Phase 5, warehouse load, `python -m src.etl.load_warehouse`):
 
-- Initial load = the first batch; history split into 1 initial batch and 12 monthly 2017 batches
-- Row-level UPSERT on business keys; Order Date watermark with a configurable look-back window
-- Atomic dimension + fact loading with source-to-warehouse reconciliation
+- One extraction batch per load transaction, in **strict ascending batch order**; nothing is ever skipped, an orphaned `RUNNING` batch stops the loader, and `--reprocess` re-applies only the latest loaded batch
+- Type 1 dimensions (latest order wins within a batch; Unknown members never updated) and a fact UPSERT on `source_row_id` that writes only new or changed rows; `fact_sales.batch_id` records the batch that last changed each fact (now a foreign key)
+- 10 load checks per batch (L01–L07 blocking: eligibility, dates, Unknown-member collisions and keys, row accounting, **row-level and total reconciliation**, lineage; L08 late-arriving rows and L09 Type 1 overwrites as warnings; L10 totals)
+- Watermark (`last_loaded_batch_id`, `last_order_date`) advanced in the same transaction; late-arriving rows (older than the last order date minus `ETL_LOOKBACK_DAYS`) are flagged, never dropped
+- Concurrency-safe: loader lock, a shared transaction-level lock on the extraction key, a locked watermark row, explicit `READ COMMITTED` and lock timeouts; tested with threads, killed connections and timeouts
+
+Still planned: splitting the history into an initial batch and monthly 2017 batches; file archiving; the analytics queries.
 
 Details: [docs/etl_strategy.md](docs/etl_strategy.md)
 
@@ -105,10 +109,13 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 
 Copy-Item .env.example .env        # then edit .env with your connection details
-python -m src.database.init_db     # database + schemas + star schema + staging/audit (safe to re-run)
+python -m src.database.init_db     # database + schemas + star schema + staging/audit/load (safe to re-run)
 python -m src.database.check_connection
 python -m src.database.verify_schema  # star schema and ETL objects match the spec
 python -m src.etl.extract_stage    # stage data\raw\superstore_raw.csv (re-run = SKIPPED)
+python -m src.etl.load_warehouse --list   # read-only: batches, loads and the watermark
+# Back up the database first (see docs/environment_setup.md), then:
+python -m src.etl.load_warehouse   # load all pending successful batches (re-run = nothing to load)
 pytest -m "not integration"        # unit tests; see the setup guide for integration tests
 ```
 
@@ -121,10 +128,14 @@ pytest -m "not integration"        # unit tests; see the setup guide for integra
 ├── sql/ddl/warehouse/   01–06 tables, 07 Unknown members, 08 date dimension
 ├── sql/ddl/audit/       batch_log, rejected_rows, dq_results
 ├── sql/ddl/staging/     stg_sales_raw, typed view + parse functions, stg_sales_clean
+├── sql/ddl/load/        load_log, load_check_results, watermark, fact_sales.batch_id FK
 ├── sql/transform/       row rules R01–R13 and clean load (insert-only)
 ├── sql/quality/         B01–B04, W01–W05, I01–I04 (read-only)
+├── sql/load/            admission (locks, state), dimension and fact UPSERTs, watermark
+├── sql/load_quality/    L01–L10 load checks (read-only)
 ├── src/database/        config, connection, init_db, check_connection, schema_spec, verify_schema
-├── src/etl/             source_spec, source_file, batch_log, staging_loader, validation, extract_stage
+├── src/etl/             source_spec, source_file, batch_log, staging_loader, validation, extract_stage,
+│                        load_spec, load_log, warehouse_loader, load_checks, load_warehouse
 ├── src/logging_config.py
 ├── tests/unit/          no database needed
 ├── tests/integration/   dedicated *_test database only

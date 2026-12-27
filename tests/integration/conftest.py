@@ -9,13 +9,19 @@ Safety rules:
 * Phase 4 extraction tests must commit. Every batch they create is recorded the
   moment its RUNNING row is committed (``on_batch_created``), and removed at the
   end of the session by tests/integration/cleanup.py, behind three guards.
+* Phase 5 load tests use ``load_env``: a unique source name per test (``t5_``
+  prefix), and a guarded per-test cleanup of the loads, facts, test-source
+  watermarks and dimension rows the test created (decision P5-12).
 """
 
 from __future__ import annotations
 
+import itertools
 import os
+import uuid
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
@@ -26,8 +32,11 @@ from dotenv import load_dotenv
 from src.database.config import DEFAULT_ENV_FILE, TEST_PREFIX, DatabaseConfig, load_database_config
 from src.database.connection import get_connection
 from src.database.init_db import initialise_database
+from src.etl import extract_stage
 from src.etl.extract_stage import ExtractResult, run_extract
-from tests.integration.cleanup import cleanup_batches
+from src.etl.load_warehouse import LoadResult, run_load
+from tests.csv_factory import write_csv
+from tests.integration.cleanup import TEST_SOURCE_PREFIX, cleanup_batches, cleanup_loads
 
 pytestmark = pytest.mark.integration
 
@@ -111,3 +120,69 @@ def extract(initialised_test_db: DatabaseConfig, batch_registry: list[int]) -> C
         )
 
     return _run
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: warehouse-load tests
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LoadEnv:
+    """One test's view of the load: its own source name and its own batches."""
+
+    config: DatabaseConfig
+    source: str
+    conn: psycopg.Connection  # autocommit, for assertions and test-only setup
+    tmp_path: Path
+    batch_registry: list[int]
+    batch_ids: list[int] = field(default_factory=list)
+    _files: itertools.count = field(default_factory=itertools.count)
+
+    def register(self, batch_id: int) -> None:
+        self.batch_registry.append(batch_id)
+        self.batch_ids.append(batch_id)
+
+    def extract(self, rows: Sequence, *, force: bool = True, **kwargs) -> ExtractResult:
+        """Write ``rows`` to a new CSV and extract it for this test's source."""
+        path = write_csv(self.tmp_path / f"batch_{next(self._files)}.csv", rows)
+        hook = kwargs.pop("on_batch_created", None)
+
+        def _created(batch_id: int) -> None:
+            self.register(batch_id)
+            if hook is not None:
+                hook(batch_id)
+
+        return run_extract(self.config, path, force=force, max_reject_pct=Decimal(5),
+                           on_batch_created=_created, **kwargs)
+
+    def load(self, **kwargs) -> LoadResult:
+        kwargs.setdefault("lock_timeout", "30s")
+        return run_load(self.config, source_name=self.source, **kwargs)
+
+    def rows(self, query: str, params=None) -> list[tuple]:
+        return self.conn.execute(query, params).fetchall()
+
+    def scalar(self, query: str, params=None):
+        return self.conn.execute(query, params).fetchone()[0]
+
+
+@pytest.fixture
+def load_env(initialised_test_db, batch_registry, tmp_path, monkeypatch) -> Iterator[LoadEnv]:
+    """Unique source per test; per-test guarded cleanup of everything the load wrote."""
+    source = f"{TEST_SOURCE_PREFIX}{uuid.uuid4().hex[:12]}"
+    monkeypatch.setattr(extract_stage, "SOURCE_NAME", source)
+    main_db_name = os.environ.get("DB_NAME", "").strip() or None
+    conn = get_connection(initialised_test_db, autocommit=True)
+    since = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    env = LoadEnv(initialised_test_db, source, conn, tmp_path, batch_registry)
+    try:
+        yield env
+    finally:
+        try:
+            if conn.closed:
+                conn = get_connection(initialised_test_db, autocommit=True)
+            cleanup_loads(conn, env.batch_ids, since=since, configured_name=initialised_test_db.dbname,
+                          main_db_name=main_db_name)
+        finally:
+            conn.close()

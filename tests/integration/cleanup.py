@@ -10,17 +10,58 @@ Three guards must ALL pass before anything is removed:
 3. the LIVE connection's ``current_database()`` also ends with ``_test``.
 
 Only rows of the explicitly recorded batch ids are removed, children first:
-rejected_rows -> dq_results -> stg_sales_clean -> stg_sales_raw -> batch_log.
+load rows (Phase 5: load_check_results -> watermark -> fact_sales -> load_log),
+then rejected_rows -> dq_results -> stg_sales_clean -> stg_sales_raw -> batch_log.
 An empty id list runs no SQL at all.
+
+Phase 5 (decision P5-12) adds a per-test warehouse cleanup
+(``cleanup_loads``): load rows of the recorded batches, watermark rows of
+test sources (names starting with ``t5_``), and dimension rows created since
+the test started that no fact references (never the Unknown member, key -1).
+The same three guards apply.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 
 import psycopg
 
 TEST_SUFFIX = "_test"
+
+TEST_SOURCE_PREFIX = "t5_"
+
+# Phase 5 load rows of the given batch ids, children first (each takes the id array once).
+_LOAD_STATEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "audit.load_check_results",
+        "DELETE FROM audit.load_check_results WHERE load_id IN "
+        "(SELECT load_id FROM audit.load_log WHERE batch_id = ANY(%(ids)s))",
+    ),
+    (
+        "audit.watermark",
+        "DELETE FROM audit.watermark WHERE last_loaded_batch_id = ANY(%(ids)s) "
+        "OR last_load_id IN (SELECT load_id FROM audit.load_log WHERE batch_id = ANY(%(ids)s))",
+    ),
+    ("warehouse.fact_sales", "DELETE FROM warehouse.fact_sales WHERE batch_id = ANY(%(ids)s)"),
+    ("audit.load_log", "DELETE FROM audit.load_log WHERE batch_id = ANY(%(ids)s)"),
+)
+
+# Dimension rows created since a point in time and referenced by no fact (never key -1).
+_DIMENSION_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
+    (
+        f"warehouse.{table}",
+        f"DELETE FROM warehouse.{table} AS d WHERE d.created_at >= %(since)s AND d.{key} <> -1 "
+        f"AND NOT EXISTS (SELECT 1 FROM warehouse.fact_sales AS f WHERE f.{key} = d.{key})",
+    )
+    for table, key in (
+        ("dim_customer", "customer_key"),
+        ("dim_product", "product_key"),
+        ("dim_location", "location_key"),
+        ("dim_ship_mode", "ship_mode_key"),
+    )
+)
 
 _CLEANUP_STATEMENTS: tuple[tuple[str, str], ...] = (
     ("audit.rejected_rows", "DELETE FROM audit.rejected_rows WHERE batch_id = ANY(%s)"),
@@ -63,8 +104,43 @@ def cleanup_batches(
     assert_safe_test_database(configured_name, main_db_name, live_name)
     removed: dict[str, int] = {}
     with conn.transaction():
+        for table, statement in _LOAD_STATEMENTS:
+            removed[table] = conn.execute(statement, {"ids": ids}).rowcount
         for table, statement in _CLEANUP_STATEMENTS:
             removed[table] = conn.execute(statement, (ids,)).rowcount
     if not conn.autocommit:
         conn.commit()  # the block above is a savepoint inside the implicit transaction
+    return removed
+
+
+def cleanup_loads(
+    conn: psycopg.Connection,
+    batch_ids: Sequence[int],
+    *,
+    since: datetime,
+    configured_name: str,
+    main_db_name: str | None,
+) -> dict[str, int]:
+    """Per-test warehouse cleanup (P5-12) in one transaction; batches themselves stay.
+
+    Removes the load rows of ``batch_ids``, watermark rows of test sources
+    (``t5_`` prefix) and unreferenced dimension rows created at or after
+    ``since``. Returns rows removed per table.
+    """
+    assert_safe_test_database(configured_name, main_db_name)  # before touching the connection
+    ids = sorted({int(batch_id) for batch_id in batch_ids})
+    live_name = conn.execute("SELECT current_database()").fetchone()[0]
+    assert_safe_test_database(configured_name, main_db_name, live_name)
+    removed: dict[str, int] = {}
+    with conn.transaction():
+        removed["audit.watermark (test sources)"] = conn.execute(
+            "DELETE FROM audit.watermark WHERE starts_with(source_name, %s)", (TEST_SOURCE_PREFIX,)
+        ).rowcount
+        if ids:
+            for table, statement in _LOAD_STATEMENTS:
+                removed[table] = conn.execute(statement, {"ids": ids}).rowcount
+        for table, statement in _DIMENSION_STATEMENTS:
+            removed[table] = conn.execute(statement, {"since": since}).rowcount
+    if not conn.autocommit:
+        conn.commit()
     return removed

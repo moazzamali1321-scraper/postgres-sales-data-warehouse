@@ -1,8 +1,8 @@
 # ETL Strategy
 
-**Phase:** 1 – Design (updated in Phase 3 to match the implemented schema, and in Phase 4 to match the implemented extraction and staging stage).
+**Phase:** 1 – Design (updated in Phase 3 to match the implemented schema, in Phase 4 to match the implemented extraction and staging stage, and in Phase 5 to match the implemented warehouse load).
 
-**Implementation status:** extraction, staging and validation (§3, §4.1, §9.1) are **implemented in Phase 4** (`python -m src.etl.extract_stage`). Dimension and fact loading (§5–§7) are **not implemented yet**; nothing is written to the `warehouse` schema.
+**Implementation status:** extraction, staging and validation (§3, §4.1, §9.1) are **implemented in Phase 4** (`python -m src.etl.extract_stage`). Dimension and fact loading, the watermark and the load checks (§5–§7, §9.2) are **implemented in Phase 5** as a separate command (`python -m src.etl.load_warehouse`). Batch splitting and file archiving are still deferred.
 
 ---
 
@@ -41,7 +41,7 @@ sequenceDiagram
     end
 ```
 
-Phase 4 implements the steps up to and including `dq_results` (the extraction stage, §3). The `warehouse` steps and file archiving are designed here but belong to a later phase.
+The diagram is the Phase 1 design. As implemented, extraction (Phase 4, up to `dq_results`) and the warehouse load (Phase 5, §5–§7) are **two separate commands with two transactions**: `extract_stage` stages and validates a batch and marks it `SUCCESS`; `load_warehouse` later moves each `SUCCESS` batch into the warehouse in strict batch order, with its own audit table (`audit.load_log`) and checks (L01–L10). File archiving is still deferred.
 
 ---
 
@@ -50,12 +50,12 @@ Phase 4 implements the steps up to and including `dq_results` (the extraction st
 | Step | Action |
 |---|---|
 | 1 | Verify the raw file's SHA-256 against [source_data.md](source_data.md) §2 |
-| 2 | Split the raw file by Order Date: `batch_000_initial_2014-2016.csv` (6,682 lines) and `batch_001_2017-01.csv` … `batch_012_2017-12.csv` |
+| 2 | *(Deferred, decision P5-14.)* Split the raw file by Order Date into `batch_000_initial_2014-2016.csv` (6,682 lines) and monthly 2017 batches. Phase 5 loads the existing full-file batch as the initial load |
 | 3 | Create the schemas, tables, constraints and the dimension Unknown members. ✅ **Done in Phase 3** by `python -m src.database.init_db` (`sql/ddl/warehouse/01–07`) |
 | 4 | Populate `dim_date` (2014-01-01 → 2018-12-31, 1,826 rows). ✅ **Done in Phase 3** (`08_populate_dim_date.sql`) |
-| 5 | Initialise `audit.watermark` with `last_order_date = NULL` |
-| 6 | Run the pipeline on `batch_000`, which goes through exactly the same code path as an incremental batch |
-| 7 | Reconcile the warehouse totals against the batch file |
+| 5 | Initialise `audit.watermark`. ✅ **Phase 5:** the loader creates the source's row on first use (nothing loaded = NULL batch, NULL last order date) |
+| 6 | Run `extract_stage`, then `load_warehouse`. The initial load goes through exactly the same code path as an incremental batch |
+| 7 | Reconcile the warehouse totals against the batch. ✅ **Phase 5:** checks L05–L07 and L10 for every batch |
 
 The initial load is simply **the first batch**. There is no separate "full load" code path to maintain or test.
 
@@ -125,64 +125,83 @@ Casting is done with **safe validation first**: regex checks inside the three `s
 
 ---
 
-## 5. Dimension Loading
+## 5. Dimension Loading (implemented in Phase 5)
 
-Order: `dim_ship_mode` → `dim_customer` → `dim_product` → `dim_location` (any order works, but all run **before** the fact).
+Run order: `dim_ship_mode` → `dim_customer` → `dim_product` → `dim_location`, all **before** the fact and in the same work transaction (`sql/load/03`–`06`). Each script is a single statement with data-modifying CTEs:
 
-```sql
--- Pattern only (illustrative, not yet implemented)
-INSERT INTO warehouse.dim_customer (customer_id, customer_name, segment)
-SELECT DISTINCT customer_id, customer_name, segment
-FROM staging.stg_sales_clean
-ON CONFLICT (customer_id) DO UPDATE
-SET customer_name = EXCLUDED.customer_name,
-    segment       = EXCLUDED.segment,
-    updated_at    = now()
-WHERE (dim_customer.customer_name, dim_customer.segment)
-      IS DISTINCT FROM (EXCLUDED.customer_name, EXCLUDED.segment);
-```
+1. **In-batch winner** per business key: `DISTINCT ON (key) ORDER BY key, order_date DESC, source_record_no DESC`, i.e. the attributes of the latest order, and on a tie the later line in the file (P5-06).
+2. **Classify against the current dimension** (same snapshot): `insert` (key not present), `update` (attributes differ, `IS DISTINCT FROM`), `unchanged`.
+3. **Upsert:** `INSERT … ON CONFLICT (business key) DO UPDATE SET <attributes>, updated_at = now() WHERE d.<key> <> -1 AND (<attributes>) IS DISTINCT FROM (EXCLUDED…)`. `dim_ship_mode` has no attributes and uses `DO NOTHING`.
+4. **Return counts:** rows in batch, inserted, updated, unchanged, rows actually written, and example keys. Written ≠ inserted + updated fails check **L05**.
 
-- **SCD Type 1:** attributes are overwritten only when they actually changed (`IS DISTINCT FROM`), so unchanged rows are not rewritten.
-- Conflict targets are the business keys: `customer_id`; (`product_id`, `product_name`); (`country`, `state`, `city`, `postal_code`); `ship_mode_name`.
+- **SCD Type 1:** attributes are overwritten only when they actually changed. Overwrites are reported by check **L09** (warning).
+- **Unknown members (key −1) are never updated.** A batch whose business key equals an Unknown member's key is blocked before anything is written (check **L03**).
+- Business keys: `customer_id`; (`product_id`, `product_name`); (`country`, `state`, `city`, `postal_code`); `ship_mode_name`.
 
 ---
 
-## 6. Fact Loading
+## 6. Fact Loading (implemented in Phase 5)
 
-1. Join `stg_sales_clean` to every dimension on its business key to get surrogate keys. A missed lookup in a **non-date** dimension falls back to `-1` (Unknown) and is counted as a DQ failure. `dim_date` has no Unknown member: order and ship dates must match a real date (rows with bad dates were already quarantined).
-2. `INSERT … ON CONFLICT (source_row_id) DO UPDATE … WHERE … IS DISTINCT FROM …`. Insert and update only the source columns (`quantity`, `sales_amount`, `discount_rate`, `profit_amount`, keys, `order_id`, `batch_id`) and set `updated_at = now()`. `gross_sales_amount`, `discount_amount` and `cost_amount` are generated columns: PostgreSQL rejects writes to them and recalculates them automatically.
-3. `RETURNING (xmax = 0) AS inserted` counts **inserted vs updated** rows. Unchanged rows = clean rows − inserted − updated.
-4. Store the counts in `audit.batch_log`.
+1. **Classification** (`sql/load/07_classify_fact_rows.sql`) builds the temporary table `tmp_fact_load`: every clean row of the batch with its date keys (`YYYYMMDD`), dimension keys looked up by business key with `COALESCE(key, -1)` (P5-09), and one action:
+   - `insert`: no fact with this `source_row_id`;
+   - `stale`: the existing fact was last changed by a **later** batch (must be 0, check L05);
+   - `unchanged`: all 11 compared columns are equal (`order_id`, both date keys, the 4 dimension keys, `quantity`, `sales_amount`, `discount_rate`, `profit_amount`);
+   - `update`: otherwise.
+
+   It also keeps the existing fact's `batch_id` and `updated_at` (for lineage check L07) and a late-arriving flag (§7). The table lives until the per-batch work connection is closed (the project's SQL never uses the words of destructive statements, so `ON COMMIT DROP` is not used).
+2. **Upsert** (`08_upsert_fact_sales.sql`): only `insert` and `update` rows; `ON CONFLICT (source_row_id) DO UPDATE … WHERE (f.batch_id IS NULL OR f.batch_id <= EXCLUDED.batch_id) AND (11 columns) IS DISTINCT FROM (…)`. The row count must equal inserted + updated (L05). `gross_sales_amount`, `discount_amount` and `cost_amount` are generated columns and are never written.
+3. **Lineage (P5-05):** `fact_sales.batch_id` = the extraction batch that last **changed** the fact. Unchanged facts keep their earlier `batch_id` and `updated_at`. `fact_sales.batch_id` now has a foreign key to `audit.batch_log` (`fk_fact_sales_batch`, nullable).
+4. **Counts** go to `audit.load_log` (`facts_inserted`, `facts_updated`, `facts_unchanged`, `facts_stale`, `dimension_counts`). The reserved count columns in `audit.batch_log` stay NULL (P5-02).
 
 **Why `INSERT … ON CONFLICT` rather than `MERGE`?** It works on every supported PostgreSQL version (9.5+), whereas `MERGE` needs 15+. Both environments (16.16 cloud, 17.12 local) support either, but `ON CONFLICT` keeps the design portable.
 
 ---
 
-## 7. Incremental Loading and Watermark Strategy
+## 7. Incremental Loading, Ordering and Watermark (implemented in Phase 5)
 
-The source has **no `last_updated` column** (DQ-13), so change detection uses an **Order Date high-water mark plus a look-back window**:
+The source has **no `last_updated` column** (DQ-13). The incremental unit is **one extraction batch**: every clean row of the batch is processed, and rows that look late are flagged, never dropped (P5-04).
 
-| Element | Design |
+| Element | Implementation |
 |---|---|
-| Watermark table | `audit.watermark(source_name PK, last_order_date, last_batch_id, updated_at)` |
-| Selection rule | Process clean rows where `order_date > last_order_date − lookback_days` (or all rows when the watermark is NULL) |
-| Look-back window | Configurable `ETL_LOOKBACK_DAYS` (default **7**) to capture late-arriving or corrected lines from the previous period |
-| Older rows | Rows dated before the look-back window are **not silently dropped**: they are logged in `dq_results` as late-arriving and, by default, still UPSERTed |
-| Advancing | `last_order_date = MAX(order_date)` of the batch, updated **inside the same transaction** as the fact load, so it can never move ahead of committed data |
-| Idempotency | A re-run of any batch produces zero new rows: file-level checksum skip plus row-level UPSERT |
+| Watermark table | `audit.watermark(source_name PK, last_loaded_batch_id, last_load_id, last_order_date, updated_at)` |
+| Order of batches (P5-07) | Strict ascending `batch_id`. Only the **lowest** batch above the watermark that is `RUNNING` or `SUCCESS`-and-not-loaded may be considered, and it loads only if it is `SUCCESS`. A `RUNNING` batch there stops the loader (exit 3). Nothing is ever skipped. `FAILED`/`SKIPPED` extraction batches are not loadable and do not block |
+| Late-arriving rule | A row is late iff `order_date < last_order_date − ETL_LOOKBACK_DAYS` (strict), with `last_order_date` read from the locked watermark row **before** the batch is applied. No watermark = nothing is late. Late rows that are inserted or updated are counted by **L08** (warning); unchanged late rows appear only in its details |
+| Look-back window | `ETL_LOOKBACK_DAYS`, integer 0–3650, default **7**; any other value is a configuration error (exit 1) |
+| Advancing | Inside the same transaction as the fact load, conditional (exactly one row): normal load only when `COALESCE(last_loaded_batch_id, 0) < N`; `last_order_date = GREATEST(old, batch max)` |
+| Reprocess | `--reprocess --batch-id N` only for the latest loaded batch (N = watermark batch); later batches never block it. It re-applies the batch, keeps the watermark batch and `last_order_date`, and sets `last_load_id` to the new load (`reprocess = true`) |
+| Idempotency | Re-running the loader loads nothing new (exit 0); `--batch-id N` of a loaded batch is a no-op (exit 0); a replayed batch yields only `unchanged` facts |
 
 ```mermaid
 flowchart LR
-    W[(audit.watermark<br/>last_order_date)] --> R{order_date vs<br/>watermark − lookback}
-    R -->|newer| N[Insert as new]
-    R -->|inside look-back| U[UPSERT<br/>update if changed]
-    R -->|older than look-back| L[Flag late-arriving<br/>then UPSERT]
+    W[(audit.watermark<br/>last_order_date)] --> R{order_date vs<br/>last_order_date − lookback}
+    R -->|not older| N[Insert, update<br/>or unchanged]
+    R -->|older| L[Same UPSERT<br/>flagged by L08]
     N --> M[Advance watermark<br/>in same transaction]
-    U --> M
     L --> M
 ```
 
-**Testing incremental behaviour (later phase):** a test-only replay batch will contain (a) rows already loaded, (b) a changed value on a loaded row, and (c) a brand-new row. Expected result: 0 duplicates, 1 update, 1 insert.
+### 7.1 Admission and concurrency (decision P5-16)
+
+| Connection | Settings | Steps |
+|---|---|---|
+| Control | autocommit, session `lock_timeout` 30 s | Loader advisory lock `sales_warehouse:load_warehouse:<source>` (try-only; held → exit 5) → create the watermark row if missing → mark abandoned `RUNNING` loads `FAILED` → insert each `RUNNING` load row **after** admission → record `FAILED` after a rollback |
+| Work (new per batch) | explicit `READ COMMITTED`, `SET LOCAL lock_timeout` 30 s | **S1** `pg_try_advisory_xact_lock_shared` on the extraction key (false → exit 5, nothing written) → **S2** `SELECT … FROM audit.watermark … FOR UPDATE` → **S3** one admission statement (one snapshot) → L01–L03 → dimensions → classification → fact upsert → L04–L10 → watermark → load `SUCCESS` (conditional on `RUNNING`) → check results → `COMMIT` |
+
+- While a loader holds the shared extraction key, a new extraction cannot take its exclusive lock and **exits with code 5**. While an extraction holds it, the loader exits with code 5. Without `--batch-id` the loader takes the key again for every batch, so an extraction can start between two batches; the loader then stops with exit 5.
+- The control connection never waits on locks held by its own work transaction.
+- If the loader's control connection dies, its loader lock is released; another loader marks the old load `FAILED` and then waits for the old watermark lock. The old work transaction finds its load no longer `RUNNING` and rolls back, so a batch can never be loaded twice.
+- Lock timeout (55P03), deadlock (40P01) and serialization failure (40001) map to exit 5 (a `FAILED` load row is recorded if one exists). A statement timeout is exit 4.
+
+### 7.2 Exit codes of `load_warehouse`
+
+| Code | Meaning |
+|---|---|
+| 0 | Loaded, nothing to load, or the requested batch is already loaded |
+| 1 | Configuration error (including `ETL_LOOKBACK_DAYS`, `--reprocess` without `--batch-id`, bad `--batch-id`) |
+| 2 | The control connection cannot connect |
+| 3 | Request refused (order, status, source, anomaly) or a blocking check failed |
+| 4 | Unexpected error (including the work connection failing to open and statement timeouts) |
+| 5 | Retry later: another loader or an extraction is running, or a lock timeout, deadlock or serialization failure |
 
 ---
 
@@ -217,25 +236,26 @@ Every batch writes one `audit.dq_results` row per check: **33 rows** for a batch
 
 **Results on the real Sample Superstore file** (cloud; locally confirmed on 2026-12-26: `SUCCESS`, 9,994 read / staged / valid, 0 rejected, identical re-run `SKIPPED`): all F, R and B checks pass; 9,994 read = staged = valid, 0 rejected; W01 = 1 group: Row IDs 3406/3407 (source issue **DQ-06**; approved: both loaded, warning only), W02 = 32, W03–W05 = 0; I01 = 438, I02 = 7, I03 = 16, I04 = 9,994. B04 totals: sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, 5,009 distinct orders (both sides).
 
-### 9.2 Warehouse-load checks (design; later phase)
+### 9.2 Warehouse-load checks (implemented in Phase 5)
 
-The DQ-C IDs below are the Phase 1 design. DQ-C01–C07 and DQ-C09 are now covered by F04, R02–R11, B03 and W01; the remaining checks apply to the warehouse load.
+Every load attempt writes one `audit.load_check_results` row per check that ran: **10 rows** when the load reaches the end; L01–L03 only when a pre-check blocks. Status rule: BLOCKING → `FAIL` when the affected count is above 0; WARNING → `WARN`; INFO → always `PASS`. Any blocking failure rolls the whole batch back; the load is recorded as `FAILED` together with the results.
 
-| Check | Rule | Severity | On failure |
+| Code | Severity | When | Rule |
 |---|---|---|---|
-| DQ-C01 | Header matches the expected 21 columns | Blocking | Fail batch |
-| DQ-C02 | Required fields not NULL (Row ID, Order ID, dates, Customer ID, Product ID, Sales, Quantity) | Row-level | Quarantine row |
-| DQ-C03 | Dates parse and ship date ≥ order date | Row-level | Quarantine row |
-| DQ-C04 | Quantity > 0, Sales > 0, 0 ≤ Discount < 1 | Row-level | Quarantine row |
-| DQ-C05 | Postal code is 5 digits after padding | Row-level | Quarantine row |
-| DQ-C06 | Region, Segment, Ship Mode, Category in allowed value lists | Row-level | Quarantine row |
-| DQ-C07 | Rejected rows ≤ `ETL_MAX_REJECT_PCT` of the batch (default 5%) | Blocking | Fail batch |
-| DQ-C08 | No Unknown (`-1`) customer, product, location or ship-mode keys in `fact_sales` for this batch | Blocking | Fail batch |
-| DQ-C09 | Content duplicates with different Row IDs | Warning | Log the Row IDs in `dq_results`; load all rows |
-| DQ-C10 | Late-arriving rows (older than the look-back) | Warning | Log only |
-| DQ-C11 | **Reconciliation:** clean rows = inserted + updated + unchanged | Blocking | Fail batch |
-| DQ-C12 | **Reconciliation:** `SUM(sales)`, `SUM(profit)`, `SUM(quantity)` in clean staging = the same sums in `fact_sales` for this batch's Row IDs | Blocking | Fail batch |
-| DQ-C13 | Post-load warehouse checks: PK uniqueness, FK orphans = 0, business-key uniqueness | Blocking | Fail batch |
+| L01 | Blocking | before writing | Batch is `SUCCESS`, belongs to the source, and its clean rows = `rows_valid` |
+| L02 | Blocking | before writing | Every order and ship date exists in `dim_date` (P5-08) |
+| L03 | Blocking | before writing | No business key equals an Unknown member's key (the −1 rows are joined, not hard-coded) |
+| L04 | Blocking | after the upsert | No fact of the batch references an Unknown (−1) customer, product, location or ship mode (design DQ-C08) |
+| L05 | Blocking | after the upsert | inserted + updated + unchanged + stale = clean rows; stale = 0; fact upsert rows = inserted + updated; every dimension wrote exactly inserted + updated (design DQ-C11) |
+| L06 | Blocking | after the upsert | Row-level `EXCEPT` in both directions between the batch (with computed date keys and business keys) and the facts read back through the dimensions, plus totals: rows, sales, profit, quantity, distinct orders (design DQ-C12) |
+| L07 | Blocking | after the upsert | Lineage: inserted/updated facts carry this batch and this transaction's timestamps; unchanged facts keep their previous `batch_id` and `updated_at`; full coverage; table-wide counts agree |
+| L08 | Warning | after the upsert | Late-arriving rows inserted or updated (§7; design DQ-C10) |
+| L09 | Warning | after the upsert | Dimension attributes overwritten (Type 1) |
+| L10 | Info | after the upsert | Warehouse totals (facts, sales, profit, quantity, orders, dimension rows) |
+
+DQ-C01–C07 and DQ-C09 are covered by the extraction checks (§9.1). DQ-C13 (PK, FK and business-key integrity) is enforced by the warehouse constraints themselves.
+
+**Results on the real Sample Superstore file (cloud):** first load of the full-file batch: all checks `PASS`; 9,994 facts inserted; dimension rows added 793 customers, 1,894 products, 632 locations, 4 ship modes; totals sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, 5,009 orders; watermark `last_order_date` 2017-12-30. The first production load on the local main database has **not** been run.
 
 Full-history reconciliation (after all batches are loaded) must match the raw-file baseline in [business_requirements.md](business_requirements.md) §4.
 
@@ -245,12 +265,12 @@ Full-history reconciliation (after all batches are loaded) must match the raw-fi
 
 | Concern | Approach |
 |---|---|
-| Transactions | Extraction (Phase 4): one work transaction per batch for COPY + rejections + clean load + checks + `SUCCESS`. Warehouse load (later): one transaction per batch for dimensions + fact + watermark. Any exception triggers `ROLLBACK` |
-| Concurrency | Per-source advisory lock; a second run exits with code 5 and writes nothing. A `RUNNING` batch left by a crash is marked `FAILED` by the next run. Batches are only finalised while still `RUNNING`, so an abandoned batch can never be turned into `SUCCESS` (§3.1) |
-| Batch status | `batch_log` is written in a **separate** short transaction, so a `FAILED` status survives the rollback |
+| Transactions | Extraction (Phase 4): one work transaction per batch for COPY + rejections + clean load + checks + `SUCCESS`. Warehouse load (Phase 5): one work transaction (and one work connection) per batch for dimensions + facts + checks + watermark + load `SUCCESS`; the loader stops at the first failure (P5-13). Any exception triggers `ROLLBACK` |
+| Concurrency | Extraction: per-source advisory lock; a second run exits with code 5 and writes nothing. A `RUNNING` batch left by a crash is marked `FAILED` by the next run. Batches are only finalised while still `RUNNING`, so an abandoned batch can never be turned into `SUCCESS` (§3.1). Loading: loader lock plus a shared transaction-level lock on the extraction key and the locked watermark row (§7.1). An extraction that exits with code 5 may mean that a load is running |
+| Batch and load status | `batch_log` and `load_log` failures are written in a **separate** short transaction on the control connection, so a `FAILED` status survives the rollback. Only a `RUNNING` row is ever finalised |
 | Exceptions | Custom exception classes (e.g. `SchemaMismatchError`, `DataQualityError`) are caught at the pipeline level, logged with the batch ID, and re-raised so the exit code is non-zero |
 | Re-runs | A failed file stays in `incoming/`. After the cause is fixed, re-running processes it again safely, because nothing was committed |
-| Logging | Python `logging` with a format of timestamp, level, module and batch ID, written to the console and to a rotating file (`logs/extract_stage.log` for the extraction stage) |
+| Logging | Python `logging` with a format of timestamp, level, module and batch ID, written to the console and to a rotating file (`logs/extract_stage.log` for extraction, `logs/load_warehouse.log` for the load) |
 | Log levels | INFO: batch start/end and counts · WARNING: DQ warnings, late rows · ERROR: failures with stack trace |
 | Secrets | Connection strings are never logged; the password is masked |
 | SQL safety | Parameterised queries for all values. Identifiers come only from code constants, never from file content |
@@ -264,7 +284,7 @@ Full-history reconciliation (after all batches are loaded) must match the raw-fi
 | `DB_HOST` / `DB_PORT` | `localhost` / `5432` | Connection |
 | `DB_NAME` | `sales_warehouse` | Target database |
 | `DB_USER` / `DB_PASSWORD` | – | Credentials (never committed) |
-| `ETL_LOOKBACK_DAYS` | `7` | Watermark look-back (later phase; not read yet) |
+| `ETL_LOOKBACK_DAYS` | `7` | Late-arriving look-back in days, integer 0–3650 (**used from Phase 5**, check L08) |
 | `ETL_MAX_REJECT_PCT` | `5` | Reject threshold for B03, 0–100 (**used from Phase 4**) |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 
@@ -276,8 +296,8 @@ Full-history reconciliation (after all batches are loaded) must match the raw-fi
 |---|---|
 | R-01 | The raw source file is **never modified**. Every correction is a documented transformation (§4) applied to staged copies |
 | R-02 | Incremental loads are **idempotent**: re-running any batch creates no duplicates (§7, §8) |
-| R-03 | Late-arriving rows are flagged (DQ-C10) and UPSERTed, never silently dropped (§7) |
-| R-04 | Source-to-warehouse reconciliation (DQ-C11, DQ-C12) is mandatory for every batch, plus a full-history check |
+| R-03 | Late-arriving rows are flagged (DQ-C10, implemented as L08) and UPSERTed, never silently dropped (§7) |
+| R-04 | Source-to-warehouse reconciliation (DQ-C11, DQ-C12; implemented as L05–L07) is mandatory for every batch, plus a full-history check |
 | R-05 | Product business key = (`product_id`, `product_name`) for the dimension UPSERT and the fact lookup (re-verified in Phase 3: 32 IDs carry two distinct, concurrently sold products) |
 | R-06 | DQ-06 duplicates (Row IDs 3406/3407) are both loaded, with a warning (same decision as A-05 in PROJECT_PROGRESS.md; implemented in Phase 4 as check W01) |
 | R-07 | Cloud test results and local Windows results are reported separately |
