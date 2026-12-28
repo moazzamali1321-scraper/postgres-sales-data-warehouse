@@ -6,6 +6,7 @@ ETL (Phase 4): audit and staging tables, constraints, multi-column foreign
 keys, indexes, the raw-fields view and the parse functions.
 Load (Phase 5): load log, load check results and watermark tables, their
 constraints and indexes, and the validated fact_sales.batch_id foreign key.
+Phase 7: the incremental-load audit view (checked with the load objects).
 Read-only: it never changes the database.
 
 Usage (from the project root)::
@@ -278,8 +279,8 @@ WHERE n.nspname = ANY(%s)
 def verify_etl(conn: psycopg.Connection) -> list[str]:
     """Return differences between the live audit/staging objects and the Phase 4 spec.
 
-    The Phase 5 load tables also live in the audit schema; they are checked by
-    ``verify_load`` and skipped here.
+    The Phase 5 load tables and the Phase 7 load views also live in the audit
+    schema; they are checked by ``verify_load`` and skipped here.
     """
     schemas = list(spec.ETL_SCHEMAS)
     load_tables = set(spec.LOAD_TABLE_COLUMNS)
@@ -317,7 +318,11 @@ def verify_etl(conn: psycopg.Connection) -> list[str]:
     actual_indexes = dict(conn.execute(_ETL_INDEXES_SQL, (schemas,)).fetchall())
     problems += compare_named("index", spec.ETL_SECONDARY_INDEXES, actual_indexes)
 
-    actual_views = {name: tuple(cols) for name, cols in conn.execute(_ETL_VIEWS_SQL, (schemas,))}
+    actual_views = {
+        name: tuple(cols)
+        for name, cols in conn.execute(_ETL_VIEWS_SQL, (schemas,))
+        if name not in spec.LOAD_VIEWS
+    }
     problems += compare_named("view", spec.ETL_VIEWS, actual_views)
     for extra in sorted(set(actual_views) - set(spec.ETL_VIEWS)):
         problems.append(f"unexpected view {extra}")
@@ -386,6 +391,14 @@ def verify_load(conn: psycopg.Connection) -> list[str]:
         if table in load_tables
     }
     problems += compare_named("index", spec.LOAD_INDEXES, actual_indexes)
+
+    # Phase 7 (P7-02): read-only load views
+    actual_views = {
+        name: tuple(cols)
+        for name, cols in conn.execute(_ETL_VIEWS_SQL, (["audit"],))
+        if name in spec.LOAD_VIEWS
+    }
+    problems += compare_named("view", spec.LOAD_VIEWS, actual_views)
     return problems
 
 
@@ -452,11 +465,12 @@ def main(argv: list[str] | None = None) -> int:
         len(spec.ETL_FUNCTIONS),
     )
     logger.info(
-        "Load objects PASSED: %d load tables, %d constraints, %d foreign keys, %d indexes",
+        "Load objects PASSED: %d load tables, %d constraints, %d foreign keys, %d indexes, %d view(s)",
         len(spec.LOAD_TABLE_COLUMNS),
         sum(len(c) for c in spec.LOAD_TABLE_CONSTRAINTS.values()),
         len(spec.LOAD_FOREIGN_KEYS),
         len(spec.LOAD_INDEXES),
+        len(spec.LOAD_VIEWS),
     )
     return EXIT_OK
 

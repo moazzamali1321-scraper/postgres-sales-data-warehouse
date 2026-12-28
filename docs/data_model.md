@@ -1,10 +1,10 @@
 # Data Model – Star Schema
 
-**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25). Load tables and the `fact_sales.batch_id` foreign key (§8.7) implemented in Phase 5 (2026-12-27). Measure mapping and the unit-price view `warehouse.v_fact_sales_measures` (§4.1) added in Phase 6 (2026-12-28).
+**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25). Load tables and the `fact_sales.batch_id` foreign key (§8.7) implemented in Phase 5 (2026-12-27). Measure mapping and the unit-price view `warehouse.v_fact_sales_measures` (§4.1) added in Phase 6 (2026-12-28). The incremental-load audit view `audit.v_incremental_load_audit` (§8.8) added in Phase 7 (2026-12-28).
 **Target schema:** `warehouse` (PostgreSQL)
 **DDL:** [`sql/ddl/warehouse/`](../sql/ddl/warehouse/) · **Machine-readable spec:** [`src/database/schema_spec.py`](../src/database/schema_spec.py) · **Check:** `python -m src.database.verify_schema`
 
-> **Status:** tables, constraints, indexes, Unknown members and the date dimension are created and verified in the cloud (PostgreSQL 16.16) and locally (PostgreSQL 17.12, Phases 3–5, as you reported). The main database was populated by the Phase 5 production load on 2026-12-27 (9,994 facts; evidence: `logs/load_warehouse.log` on the D drive). The Phase 6 view is verified in the cloud; its local verification is pending.
+> **Status:** tables, constraints, indexes, Unknown members and the date dimension are created and verified in the cloud (PostgreSQL 16.16) and locally (PostgreSQL 17.12, Phases 3–6, as you reported). The main database was populated by the Phase 5 production load on 2026-12-27 (9,994 facts; evidence: `logs/load_warehouse.log` on the D drive). The Phase 6 view is verified locally (Phase 6 committed as `3d73ed6`). The Phase 7 audit view is verified in the cloud and locally (as you reported on 2026-12-28: `init_db` and `verify_schema` passed on the test and main databases); Phase 7 is not committed yet.
 
 ---
 
@@ -431,12 +431,32 @@ erDiagram
 | `rows_clean`, `facts_inserted`, `facts_updated`, `facts_unchanged`, `facts_stale` | integer, nullable | `>= 0`; fact counts are recorded only for `SUCCESS` |
 | `dimension_counts` | jsonb, nullable | object per dimension: rows in batch, inserted, updated, unchanged, written, examples |
 | `error_message` | text | at most 2,000 characters, password-scrubbed |
-| `started_at`, `finished_at`, `updated_at` | timestamptz | |
+| `started_at`, `finished_at`, `updated_at` | timestamptz | `started_at` = when the load row was inserted (after admission). Since Phase 7 (P7-01) `finished_at` and `updated_at` are the actual time (`clock_timestamp()`); `SUCCESS` rows written before Phase 7 hold the start of their work transaction, which is earlier than `started_at` |
 
 Partial unique index `uq_load_log_batch_success (batch_id) WHERE status = 'SUCCESS' AND NOT reprocess`: at most one normal successful load per batch (reprocess loads may repeat). Index `ix_load_log_source_status (source_name, status)`.
 
-**`audit.load_check_results`**: one row per check per load (`L01`–`L10`, unique per load), same shape as `dq_results`: `check_code`, `check_name`, `severity` (`BLOCKING`/`WARNING`/`INFO`), `status` (`PASS`/`FAIL`/`WARN`), `affected_count`, `details`. FK `fk_load_check_results_load` → `audit.load_log`.
+**`audit.load_check_results`**: one row per check per load (`L01`–`L10`, unique per load), same shape as `dq_results`: `check_code`, `check_name`, `severity` (`BLOCKING`/`WARNING`/`INFO`), `status` (`PASS`/`FAIL`/`WARN`), `affected_count`, `details`, `checked_at` (since Phase 7 the actual time the result was recorded). FK `fk_load_check_results_load` → `audit.load_log`.
 
-**`audit.watermark`**: one row per source. `source_name` PK; `last_loaded_batch_id` (FK `fk_watermark_batch`) and `last_load_id` (FK `fk_watermark_load`), both NULL until the first load (CHECK `ck_watermark_ids`); `last_order_date` (latest order date loaded, used by the late-arriving rule); `updated_at`.
+**`audit.watermark`**: one row per source. `source_name` PK; `last_loaded_batch_id` (FK `fk_watermark_batch`) and `last_load_id` (FK `fk_watermark_load`), both NULL until the first load (CHECK `ck_watermark_ids`); `last_order_date` (latest order date loaded, used by the late-arriving rule); `updated_at` (since Phase 7 the actual time of the last advance or reprocess, between the load's `started_at` and `finished_at`).
 
-Object counts verified by `verify_schema`: 3 load tables, 15 primary/unique/check constraints, 5 foreign keys (including `fk_fact_sales_batch`), 2 indexes.
+Object counts verified by `verify_schema`: 3 load tables, 15 primary/unique/check constraints, 5 foreign keys (including `fk_fact_sales_batch`), 2 indexes, 1 view (§8.8).
+
+No table structure changed in Phase 7; existing audit rows were not rewritten.
+
+### 8.8 `audit.v_incremental_load_audit` – implemented in Phase 7
+
+Read-only view (`sql/ddl/load/05_v_incremental_load_audit.sql`, applied by `init_db` after the load tables, checked by `verify_schema` with the load objects). Nothing is stored; every value is derived from `batch_log`, `load_log`, `load_check_results`, `dq_results`, `watermark` and `stg_sales_clean`.
+
+**Grain:** one row per extraction batch and load attempt. A batch with no load attempt (`SKIPPED` or `FAILED` extraction, or a `SUCCESS` batch not loaded yet) has one row with NULL load columns; a batch loaded several times (retry, reprocess) has one row per attempt. Check results are aggregated before the join, so they never multiply rows. Order with `ORDER BY source_name, batch_id, load_id`.
+
+| Columns | Meaning |
+|---|---|
+| `source_name`, `batch_id`, `extraction_status`, `source_file`, `file_sha256`, `extraction_started_at` | The extraction batch (`batch_log.finished_at` is not shown: for a `SUCCESS` extraction it still records the transaction start) |
+| `rows_read`, `rows_staged`, `rows_valid`, `rows_rejected` | Extraction counts |
+| `extraction_failed_check_codes`, `extraction_warning_check_codes`, `extraction_error_message` | `dq_results` codes with status `FAIL` / `WARN` (text arrays, empty if none, NULL if no results) and the batch error or skip reason |
+| `load_id`, `load_status`, `reprocess`, `load_started_at`, `load_finished_at` | The load attempt. `load_finished_at` is NULL while `RUNNING` and for rows whose stored `finished_at` is earlier than `started_at` (`SUCCESS` loads before Phase 7) |
+| `rows_clean`, `facts_inserted`, `facts_updated`, `facts_unchanged`, `facts_stale`, `dimension_counts` | Load counts (fact counts only for `SUCCESS`) |
+| `failed_check_codes`, `warning_check_codes`, `error_message` | `load_check_results` codes with status `FAIL` / `WARN` (empty if none, NULL if no results) and the load error |
+| `watermark_advanced` | true for a `SUCCESS` normal load; false for `FAILED` loads and reprocesses; NULL while `RUNNING` or without a load |
+| `previous_watermark_batch_id`, `new_watermark_batch_id`, `previous_last_order_date`, `new_last_order_date` | The watermark before and after the attempt, rebuilt from the loads of the source in `load_id` order: the highest batch of the earlier advancing loads, and the latest clean order date of those batches (the `GREATEST` rule of the advance). NULL before the first load; the `new_` values are NULL while `RUNNING` |
+| `is_current_watermark_load` | The load is `audit.watermark.last_load_id` of its source **now**: the current watermark pointer, not a historical value. A load that was current turns false once a later load advances or reprocesses the watermark. All other columns describe the attempt itself and do not change after later loads |

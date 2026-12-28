@@ -15,16 +15,95 @@
 | 3 | Data Warehouse Design & Schema Implementation | ✅ **Completed and locally verified** — commit `97dc117` | ✅ 173/173 pytest passed (×2 runs, plus 173/173 on a brand-new database) + `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you), commit `97dc117` |
 | 4 | Data Extraction & Staging | ✅ **Completed: cloud verified and locally verified** (2026-12-26) | ✅ 373/373 pytest passed (×2 runs) before the audit fixes; **389/389** after them + real-file extraction, `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you, PostgreSQL 17.12): `init_db` + `verify_schema` PASSED on the test and main databases; real CSV extraction `SUCCESS` (9,994 read / staged / valid, 0 rejected); identical re-run `SKIPPED`. After the audit fixes: `init_db --test` + `verify_schema --test` PASSED and the full pytest suite **389 passed** on `sales_warehouse_test` |
 | 5 | Warehouse Loading | ✅ **Completed: cloud verified and locally verified** — commit `a6daf45` | ✅ **602/602** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real-file load with exact totals (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (confirmed by you on 2026-12-28; no local test count was provided, so none is recorded). Production load on the main database 2026-12-27: 9,994 facts, L01–L10 all `PASS` (from `logs\load_warehouse.log`) |
-| 6 | Data Transformation & Warehouse Loading | 🟡 **Implemented and cloud verified** (2026-12-28); not committed | ✅ **684/684** pytest passed (×2 runs) + view DDL ×2, `verify_schema` PASSED, real-file reconciliation with exact baseline (PostgreSQL 16.16) | ⏳ **Pending** (run by you) |
-| 7+ | Defined by future phase prompts | ⏸️ Not started | – | – |
+| 6 | Data Transformation & Warehouse Loading | ✅ **Completed: cloud verified and locally verified** — commit `3d73ed6` | ✅ **684/684** pytest passed (×2 runs) + view DDL ×2, `verify_schema` PASSED, real-file reconciliation with exact baseline (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (confirmed by you on 2026-12-28: full test suite passed, production `verify_schema` passed, H01–H09 passed with all baseline figures matching, working tree clean after commit; no local test count was provided, so none is recorded). Log: `logs\reconcile_warehouse.log` 2026-12-28 09:47 |
+| 7 | Incremental Data Loading | 🟡 **Implemented, cloud verified and locally verified** (2026-12-28); not committed | ✅ **714/714** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real file in 14 incremental batches with exact baseline (PostgreSQL 16.16) | ✅ **Verified on Windows 11**: 713 full-suite tests passed plus the new regression test run separately (1 passed); the 714-test suite was not run locally in one go. Test and main database `init_db` and `verify_schema` PASSED; H01–H09 PASS with every baseline figure matching (details in the Phase 7 section) |
+| 8+ | Defined by future phase prompts | ⏸️ Not started | – | – |
 
 > **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" = run by you on the Windows 11 PC and reported back. Claude cannot execute commands on that machine, so local results are recorded **as you reported them**.
 
 ---
 
-## Phase 6 – Data Transformation & Warehouse Loading 🟡 implemented and cloud verified (2026-12-28); local verification pending
+## Phase 7 – Incremental Data Loading 🟡 implemented, cloud verified and locally verified (2026-12-28); not committed
 
-**Objective:** Close the Phase 6 roadmap (cleaning, NULL handling, duplicates, type conversions, business calculations, dimension and fact loading, SQL transformations). The gap analysis (2026-12-28, approved) found that cleaning, NULL handling, duplicates, conversions, dimension and fact loading and the SQL transformations were already complete (Phases 3–5). Phase 6 therefore adds only the approved scope P6-01 … P6-05; nothing in Phases 1–5 was rebuilt, and no production data was touched. Nothing has been committed or pushed.
+**Objective:** a reliable incremental ETL pipeline: watermark, last successful load timestamp, detection of new and updated records, UPSERT strategy, duplicate prevention, incremental load audit. The gap analysis (2026-12-28, approved) found the watermark, new and changed record detection, the UPSERT strategy and duplicate prevention already complete in Phases 4–5. Two items were partial: the last successful load timestamp (the stored completion time was the start of the load transaction) and the incremental load audit (spread over four tables). Phase 7 adds only the approved scope P7-01 … P7-05. The Phase 4–6 behaviour is unchanged, no production data was touched, and nothing has been committed or pushed.
+
+### Approved scope applied
+
+| # | Item | Implementation |
+|---|---|---|
+| P7-01 | Audit timestamps | `clock_timestamp()` instead of `now()` for `load_log.finished_at` and `updated_at` (`finish_load`), `load_check_results.checked_at` (`insert_check_results`, explicit value; the table default is unchanged) and `watermark.updated_at` (`sql/load/09_advance_watermark.sql`). Fact and dimension `updated_at` keep `now()` (lineage check L07). No table changed, no historical row rewritten, `batch_log` untouched |
+| P7-02 | Audit view | `sql/ddl/load/05_v_incremental_load_audit.sql`: `audit.v_incremental_load_audit`, one row per batch and load attempt, derived read-only from existing tables ([data_model.md](docs/data_model.md) §8.8). Registered in `init_db` (`LOAD_DDL_SCRIPTS`), `schema_spec` (`LOAD_VIEWS`) and `verify_schema` (`verify_load` checks it; `verify_etl` skips it) |
+| P7-03 | Tests T1–T6 | Identical file `SKIPPED`, then nothing to load; R12 in a later batch; business-key change; invalid later version; attribute-only change; timestamp order |
+| P7-04 | Test T7 | Real file split in the test's temporary folder into 2014–2016 plus 12 monthly 2017 batches, loaded in order, baseline H09 checked; then a correction batch |
+| P7-05 | Documentation | Watermark, change detection, checksum, UPSERT and duplicate policies, attribute-only changes, deletion limitation, view, timestamps ([etl_strategy.md](docs/etl_strategy.md) §7.3); Phase 6 recorded as complete (`3d73ed6`) |
+| O1–O3 | Not implemented (as approved) | No `batch_log` timestamp fix, no dedicated watermark column, no deletion detection |
+
+### Deliverables
+
+| File | Status | Purpose |
+|---|---|---|
+| `sql/ddl/load/05_v_incremental_load_audit.sql` | new | Incremental-load audit view |
+| `tests/unit/test_incremental_audit_rules.py` | new | 17 unit tests: timestamp SQL, unchanged fact/dimension `now()`, view script and spec |
+| `tests/integration/test_incremental_loading.py` | new | 11 integration tests: T1–T7, view grain and watermark history, read-only view, `verify_load` drift, and (after the read-only watermark audit) the view's watermark against the real `audit.watermark` after every attempt |
+| `src/etl/load_log.py` | modified | P7-01 (`finish_load`, `insert_check_results`) |
+| `sql/load/09_advance_watermark.sql` | modified | P7-01 (`updated_at`) |
+| `src/database/init_db.py`, `schema_spec.py`, `verify_schema.py` | modified | View registration and check; `Load objects PASSED … 1 view(s)` |
+| `tests/unit/test_warehouse_ddl.py` | modified | Script `load/05` in the expected list |
+| `docs/etl_strategy.md`, `data_model.md`, `architecture.md`, `environment_setup.md`, `README.md`, this file | modified | Phase 7 documentation and status |
+
+### Cloud verification (Claude, PostgreSQL 16.16, Python 3.13.18)
+
+| Check | Result |
+|---|---|
+| `pytest` full suite on `sales_warehouse_test` | ✅ **714 passed, 0 failed, 0 skipped**, run 1 (153.2 s) and run 2 (99.9 s), after the watermark regression test was added: 684 existing + 28 new tests + 2 new parameter cases (the new SQL file in the two "no destructive SQL" tests). Before that test: 713 passed, twice (196.2 s and 64.1 s) |
+| `pytest -m "not integration"` | ✅ 517 passed, 197 deselected |
+| `pytest` without a test database | ✅ 518 passed, 196 skipped |
+| New tests against the pre-Phase-7 code (P7-01 reverted in a scratch copy) | ✅ 7 fail as expected (T6, T7, the view test, 4 unit rules); T1–T5 pass, because they test existing behaviour |
+| DDL: `init_db --test` ×2 on `sales_warehouse_test`, ×2 on a brand-new database, once on the scratch database holding real loads | ✅ no errors; `verify_schema` PASSED each time (`Load objects PASSED: 3 load tables, 15 constraints, 5 foreign keys, 2 indexes, 1 view(s)`) |
+| View on the scratch database with pre-Phase-7 loads (full file, reprocess, forced replay) | ✅ 3 rows; `load_finished_at` NULL for all three (stored values earlier than `started_at`); watermark chain none → 1 → 1 (reprocess, not advanced) → 2; last order date 2017-12-30; `reconcile_warehouse --expect-baseline` still exit 0 |
+| View read-only | ✅ `information_schema.views`: not updatable, not insertable; `UPDATE` rejected |
+| Test database after each run | ✅ clean: 0 facts, 0 loads, 0 watermarks, only the Unknown members (and the two batches that were already there) |
+| Lint (ruff E/F/W/I/B/UP, line length 120) and `git diff --no-index --check` against `3d73ed6` | ✅ clean |
+| Diff against `3d73ed6` | ✅ only the files listed above |
+
+**T7 (real file, incremental):** 14 batches (6,682 rows for 2014–2016, then 107–462 per month of 2017), each `SUCCESS`, loaded in strict order, only inserts, L08 `PASS` for every batch, timestamps in order for every load. After batch 14: `reconcile_warehouse --expect-baseline` H01–H09 `PASS` with every baseline figure matching (9,994 facts, 5,009 orders, sales 2,297,200.8603); the view shows the watermark chain batch by batch, ending at 2017-12-30. Correction batch (Row ID 1 Sales 261.96 → 300.00, Row ID 2 resent unchanged): 1 updated, 1 unchanged, L08 warning for Row ID 1 (a late update, still applied); the full history reconciles (H01–H08 `PASS`, sales 2,297,238.9003), and H09 fails only on sales, gross sales, cost and average order value, exactly by the 38.04 correction.
+
+### Limitations
+
+- Deletions are not detected: a Row ID missing from a later batch keeps its fact (a batch is not a full snapshot).
+- Audit rows written before Phase 7 keep their stored timestamps; the view shows `load_finished_at` NULL for those successful loads (your main database: load 1 of 2026-12-27).
+- `batch_log.finished_at` of a successful extraction still records its transaction start (optional item O1, not approved); the view does not show it.
+- `--expect-baseline` is meaningful only while the warehouse holds exactly the raw file without corrections (T7 shows the expected difference after a correction).
+- No production batch-splitting tool; T7 splits the file only inside the test.
+
+### Local steps (for you; not run by Claude)
+
+1. `python -m src.database.init_db --test` then `python -m src.database.verify_schema --test` (the load line ends with `1 view(s)`).
+2. `python -m pytest -v` (expect **714 passed** on `sales_warehouse_test`).
+3. `python -m src.database.init_db` (adds only the view; no table or row changes), `python -m src.database.verify_schema`, then `python -m src.etl.reconcile_warehouse --expect-baseline` (expect exit 0, H01–H09 `PASS`; it changes nothing).
+4. Optional, read-only: `SELECT * FROM audit.v_incremental_load_audit ORDER BY batch_id, load_id;` (expect batch 1, load 1 `SUCCESS`, `load_finished_at` empty, `watermark_advanced` true, new watermark batch 1, 2017-12-30, current watermark load; plus one row for each other batch, if any, such as a `SKIPPED` re-run of the same file).
+
+### Local Windows verification (you; recorded 2026-12-28)
+
+| # | Check | Result |
+|---|---|---|
+| 1 | `python -m src.database.init_db --test` | ✅ PASSED |
+| 2 | `python -m src.database.verify_schema --test` | ✅ PASSED |
+| 3 | Full `pytest` suite on `sales_warehouse_test` | ✅ **713 passed** |
+| 4 | New regression test `test_view_watermark_matches_the_real_watermark_after_every_attempt`, run separately | ✅ **1 passed** |
+| 5 | Ruff | ✅ PASSED |
+| 6 | `git diff --check` | ✅ no whitespace errors (only the normal LF/CRLF warnings) |
+| 7 | `python -m src.database.init_db` (main database) | ✅ PASSED |
+| 8 | `python -m src.database.verify_schema` (main database) | ✅ PASSED |
+| 9 | `python -m src.etl.reconcile_warehouse --expect-baseline` (main database) | ✅ H01–H09 all `PASS`; every original baseline figure matches |
+
+Locally, Phase 7 was tested as 713 full-suite tests plus the separately executed regression test; the full 714-test suite was not run locally in one go. The 714/714 result (twice) is the cloud verification. Phase 7 is not committed or pushed.
+
+---
+
+## Phase 6 – Data Transformation & Warehouse Loading ✅ cloud verified and locally verified — commit `3d73ed6`
+
+**Objective:** Close the Phase 6 roadmap (cleaning, NULL handling, duplicates, type conversions, business calculations, dimension and fact loading, SQL transformations). The gap analysis (2026-12-28, approved) found that cleaning, NULL handling, duplicates, conversions, dimension and fact loading and the SQL transformations were already complete (Phases 3–5). Phase 6 therefore adds only the approved scope P6-01 … P6-05; nothing in Phases 1–5 was rebuilt, and no production data was touched. Committed by you as `3d73ed6`.
 
 ### Approved scope applied
 
@@ -73,16 +152,19 @@
 
 ### Limitations
 
-- Local verification of Phase 6 is pending (see *Local steps*).
 - `--expect-baseline` is meaningful only while the warehouse holds exactly the full raw file; after future incremental batches the baseline will legitimately differ.
 - Reconciliation scope is one source (Superstore); facts with `batch_id` NULL count as in scope for every source.
 - Dangling dimension or date keys cannot be created (the foreign keys reject them), so H06 is tested for Unknown (−1) references and the FK behaviour only.
 
-### Local steps (for you; not run by Claude)
+### Local Windows verification (you; recorded 2026-12-28)
 
-1. `python -m src.database.init_db --test` then `python -m src.database.verify_schema --test` (the warehouse line ends with `1 view(s)`).
-2. `python -m pytest -v` (expect **684 passed** on `sales_warehouse_test`).
-3. `python -m src.database.init_db` (adds only the view), `python -m src.database.verify_schema`, then `python -m src.etl.reconcile_warehouse --expect-baseline` on the main database (expect exit 0, H01–H09 `PASS`). The reconciliation changes nothing, so no backup is needed for it.
+| Item | Evidence | Result |
+|---|---|---|
+| Commit | `.git/refs/heads/master` = `3d73ed6` | ✅ |
+| Full test suite on `sales_warehouse_test` | Your confirmation (no count provided, so none is recorded) | ✅ passed |
+| `verify_schema` on the main database | Your confirmation | ✅ passed |
+| `reconcile_warehouse --expect-baseline` on the main database | Your confirmation and `logs\reconcile_warehouse.log` (2026-12-28 09:47–09:48: `sales_admin@localhost:5433/sales_warehouse`, 1 loaded batch, 9,994 eligible Row IDs and facts, H01–H09 `PASS`, every baseline metric matching, read-only, no transaction id assigned) | ✅ passed |
+| Working tree after the commit | Your confirmation | ✅ clean |
 
 ---
 
@@ -647,3 +729,8 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | 2026-12-27 | 5 | **Phase 5 committed** (`a6daf45`); production load run by you after a backup: 9,994 facts, all load checks `PASS` (from `logs/load_warehouse.log`) |
 | 2026-12-28 | 6 | Read-only Phase 6 gap analysis approved: tasks A–D, F, H already complete; E and G partially (measure naming, full-history reconciliation) |
 | 2026-12-28 | 6 | Phase 6 implemented (P6-01…P6-05): measure mapping, view `v_fact_sales_measures`, read-only `reconcile_warehouse` (H01–H09), 82 new tests (684 total), stale docs C3–C6 corrected, Phase 5 local evidence recorded. Cloud-verified (684/684 ×2); local pending; not committed |
+| 2026-12-28 | 6 | **Phase 6 committed** (`3d73ed6`) and locally verified (your confirmation; reconcile log on the D drive) |
+| 2026-12-28 | 7 | Read-only Phase 7 gap analysis approved: watermark, new/changed detection, UPSERT and duplicate prevention complete; last successful load timestamp and incremental audit partial |
+| 2026-12-28 | 7 | Phase 7 implemented (P7-01…P7-05): audit timestamps via `clock_timestamp()`, view `audit.v_incremental_load_audit`, tests T1–T7 (27 new tests, 713 total), docs. Cloud-verified (713/713 ×2); local pending; not committed |
+| 2026-12-28 | 7 | Read-only audit of the view's watermark reconstruction: no defect (running max = `GREATEST` advance). Added the regression test `test_view_watermark_matches_the_real_watermark_after_every_attempt` (714 total) and clarified that `is_current_watermark_load` is the current watermark pointer. Cloud-verified (714/714 ×2); local pending; not committed |
+| 2026-12-28 | 7 | **Phase 7 locally verified** (your report): test and main database `init_db` and `verify_schema` PASSED; 713 full-suite tests passed plus the new regression test separately (1 passed); ruff PASSED; `git diff --check` clean (LF/CRLF warnings only); H01–H09 PASS with every baseline figure matching. Not committed |

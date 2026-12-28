@@ -1,8 +1,8 @@
 # ETL Strategy
 
-**Phase:** 1 – Design (updated in Phase 3 to match the implemented schema, in Phase 4 to match the implemented extraction and staging stage, in Phase 5 to match the implemented warehouse load, and in Phase 6 for the measure mapping and full-history reconciliation).
+**Phase:** 1 – Design (updated in Phase 3 to match the implemented schema, in Phase 4 to match the implemented extraction and staging stage, in Phase 5 to match the implemented warehouse load, in Phase 6 for the measure mapping and full-history reconciliation, and in Phase 7 for incremental change detection, the audit view and the audit timestamps).
 
-**Implementation status:** extraction, staging and validation (§3, §4.1, §9.1) are **implemented in Phase 4** (`python -m src.etl.extract_stage`). Dimension and fact loading, the watermark and the load checks (§5–§7, §9.2) are **implemented in Phase 5** as a separate command (`python -m src.etl.load_warehouse`). The full-history reconciliation (§9.3) is **implemented in Phase 6** (`python -m src.etl.reconcile_warehouse`, read-only). Batch splitting and file archiving are still deferred.
+**Implementation status:** extraction, staging and validation (§3, §4.1, §9.1) are **implemented in Phase 4** (`python -m src.etl.extract_stage`). Dimension and fact loading, the watermark and the load checks (§5–§7, §9.2) are **implemented in Phase 5** as a separate command (`python -m src.etl.load_warehouse`). The full-history reconciliation (§9.3) is **implemented in Phase 6** (`python -m src.etl.reconcile_warehouse`, read-only). Phase 7 documents the existing incremental behaviour, corrects the load audit timestamps and adds the read-only view `audit.v_incremental_load_audit` (§7.3). Batch splitting and file archiving are still deferred.
 
 ---
 
@@ -202,6 +202,33 @@ flowchart LR
 | 3 | Request refused (order, status, source, anomaly) or a blocking check failed |
 | 4 | Unexpected error (including the work connection failing to open and statement timeouts) |
 | 5 | Retry later: another loader or an extraction is running, or a lock timeout, deadlock or serialization failure |
+
+### 7.3 Change detection, audit and timestamps (Phase 7)
+
+Phase 7 found the incremental pipeline of Phases 4–5 complete and kept it unchanged: the batch-based watermark, its conditional advance, strict ascending order, S1–S3 admission, classification, both UPSERTs, reprocessing, R12, W01 and the 3406/3407 policy. Phase 7 adds tests for the scenarios below (T1–T7), the audit view and the timestamp correction.
+
+**Watermark.** The watermark is batch-based, because the source has no modification timestamp: `last_loaded_batch_id` decides which batch may load next, `last_order_date` is only the reference for late-arriving rows (L08), and `last_load_id` names the load that last moved or reprocessed it. A failed load cannot move it (the advance is part of the rolled-back work transaction).
+
+**How new and changed records are detected:**
+
+| Situation | Detected by | Result |
+|---|---|---|
+| Same file delivered again (same SHA-256 as a `SUCCESS` batch of the source) | Extraction (`find_successful_batch`) | New batch row `SKIPPED`, nothing staged; the loader finds nothing new (exit 0). `--force` stages it as a new batch, whose rows then classify as `unchanged` |
+| Changed file | Different SHA-256 | New batch; every row is staged and compared |
+| New Row ID | No fact with this `source_row_id` | `insert` |
+| Same Row ID, any of the 11 compared columns different (order, dates, the 4 dimension keys, quantity, sales, discount, profit) | Row comparison (`IS DISTINCT FROM`) | `update`; `batch_id` becomes the new batch |
+| Business-key change (for example Customer ID, or Product ID / Product Name; also location and ship mode) | The dimension key changes, so the row compares different | A new dimension member is inserted, the fact is updated to it, and the old member stays |
+| Attribute-only change (customer name, segment, category, sub-category, region, …) | Type 1 dimension upsert | The dimension member is overwritten (L09 warning, counted in `dimension_counts`); the fact counts as `unchanged` and keeps its `batch_id` |
+| Same Row ID twice in one file | R12 | The latest occurrence is staged; earlier ones are rejected |
+| Invalid later version of a loaded Row ID | Row rules R01–R13 | The new version is rejected; the fact keeps its earlier values and `batch_id` |
+| Same Row ID identical in a later batch | Row comparison | `unchanged`; lineage kept |
+| Order date older than `last_order_date − ETL_LOOKBACK_DAYS` | L08 | Loaded normally, flagged as late |
+
+**Limitations.** A Row ID that is missing from a later file is **not** treated as deleted: a batch is not defined as a full snapshot of the source, so deletions are not detected and no fact is ever removed. An attribute-only change is visible in the dimension counts and L09, not in the fact counts.
+
+**Audit view.** `audit.v_incremental_load_audit` ([data_model.md](data_model.md) §8.8) shows one row per batch and load attempt: file and checksum, extraction counts and checks, load status, start and completion time, fact and dimension counts, failed and warning check codes, error messages, whether the watermark advanced and its batch and `last_order_date` before and after. It reads the existing tables only.
+
+**Audit timestamps (P7-01).** PostgreSQL `now()` is the start of the current transaction. A successful load finalises its `load_log` row inside the work transaction, which started (S1) before the load row was inserted, so `finished_at` used to be **earlier** than `started_at`; `watermark.updated_at` and `load_check_results.checked_at` had the same value. Since Phase 7 these three use `clock_timestamp()`, so every new load satisfies `started_at ≤ watermark.updated_at ≤ finished_at`, and check results are never earlier than `started_at`. Fact and dimension `updated_at` keep `now()` (the load's transaction time, which lineage check L07 relies on). Existing audit rows are not rewritten; the view shows `load_finished_at` as NULL where the stored value is earlier than `started_at`. `batch_log.finished_at` of a successful extraction still records its transaction start (outside the Phase 7 scope), so the view does not show it.
 
 ---
 

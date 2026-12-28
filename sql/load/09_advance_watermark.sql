@@ -7,6 +7,9 @@
 --                last_order_date = GREATEST(old, batch max) (NULLs ignored).
 --   reprocess:   only when the watermark already is this batch; batch and
 --                last_order_date stay, last_load_id becomes the reprocess load.
+-- updated_at = clock_timestamp() (P7-01): the actual time of the advance.
+-- now() would be the start of the work transaction, earlier than the
+-- load's started_at. Facts and dimensions keep now() (lineage, L07).
 -- Parameters: %(source_name)s, %(batch_id)s, %(load_id)s, %(reprocess)s.
 -- =============================================================================
 
@@ -19,7 +22,7 @@ SET last_loaded_batch_id = %(batch_id)s::bigint,
                                              (SELECT max(order_date) FROM staging.stg_sales_clean
                                               WHERE batch_id = %(batch_id)s::bigint))
                            END,
-    updated_at           = now()
+    updated_at           = clock_timestamp()
 WHERE source_name = %(source_name)s
   AND CASE
           WHEN %(reprocess)s::boolean THEN last_loaded_batch_id = %(batch_id)s::bigint

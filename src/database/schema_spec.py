@@ -458,3 +458,18 @@ LOAD_INDEXES: dict[str, tuple[str, bool, bool]] = {
     "uq_load_log_batch_success": ("audit.load_log", True, True),
     "ix_load_log_source_status": ("audit.load_log", False, False),
 }
+
+# Phase 7 (P7-02): read-only load views in the audit schema: "schema.view" -> columns in order.
+# Checked by verify_load; verify_etl skips them.
+LOAD_VIEWS: dict[str, tuple[str, ...]] = {
+    "audit.v_incremental_load_audit": (
+        "source_name", "batch_id", "extraction_status", "source_file", "file_sha256", "extraction_started_at",
+        "rows_read", "rows_staged", "rows_valid", "rows_rejected",
+        "extraction_failed_check_codes", "extraction_warning_check_codes", "extraction_error_message",
+        "load_id", "load_status", "reprocess", "load_started_at", "load_finished_at", "rows_clean",
+        "facts_inserted", "facts_updated", "facts_unchanged", "facts_stale", "dimension_counts",
+        "failed_check_codes", "warning_check_codes", "error_message",
+        "watermark_advanced", "previous_watermark_batch_id", "new_watermark_batch_id",
+        "previous_last_order_date", "new_last_order_date", "is_current_watermark_load",
+    ),
+}

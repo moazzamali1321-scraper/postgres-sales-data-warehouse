@@ -2,9 +2,9 @@
 
 A data engineering portfolio project that builds a **star-schema sales data warehouse** in PostgreSQL. It has a Python-orchestrated ETL pipeline, **incremental loading**, UPSERT-based deduplication, data quality checks, reconciliation and pytest coverage.
 
-> **Current status: Phase 6 (data transformation & warehouse loading: measure mapping, unit-price view, full-history reconciliation) is implemented and verified in the cloud; local Windows verification of Phase 6 is pending.** Phase 5 is locally verified (confirmed by the project owner) and the main warehouse is populated: the production load on 2026-12-27 inserted 9,994 facts with all 10 load checks passing (`logs/load_warehouse.log`).
-> Available now: validated configuration and connection module; idempotent setup of the database, schemas, the **star schema** (5 dimensions + `fact_sales`), the **staging and audit tables** and the **load tables**; an **extraction command** that stages every raw CSV record with its decoded field values unchanged (JSONB arrays), applies 7 file checks, 13 row rules and 4 blocking reconciliation checks (including exact totals), and logs every batch; a **warehouse-load command** that moves successful batches into the star schema in strict order (Type 1 dimensions, fact UPSERT with lineage, watermark, 10 load checks, safe concurrency with extraction); a **read-only reconciliation command** that checks the whole warehouse against every loaded batch and, optionally, the raw-file baseline; a **unit-price view**; verification commands; 684 pytest tests.
-> Phase 6 in the **cloud** (PostgreSQL 16.16): 684/684 tests, twice; the real file reconciles with every baseline figure matching exactly. Phase 5 in the cloud: 602/602 tests, twice.
+> **Current status: Phase 7 (incremental data loading: change-detection tests, incremental-load audit view, corrected audit timestamps) is implemented, verified in the cloud (714/714 tests, twice) and verified locally on Windows by the project owner (713 full-suite tests plus the new regression test run separately, schema checks on the test and main databases, and H01–H09 on the main database with every baseline figure matching); nothing of Phase 7 is committed yet.** Phase 6 is complete (commit `3d73ed6`, locally verified as confirmed by the project owner: full test suite, schema verification and H01–H09 with every baseline figure matching). The main warehouse is populated: the production load on 2026-12-27 inserted 9,994 facts with all 10 load checks passing (`logs/load_warehouse.log`).
+> Available now: validated configuration and connection module; idempotent setup of the database, schemas, the **star schema** (5 dimensions + `fact_sales`), the **staging and audit tables** and the **load tables**; an **extraction command** that stages every raw CSV record with its decoded field values unchanged (JSONB arrays), applies 7 file checks, 13 row rules and 4 blocking reconciliation checks (including exact totals), and logs every batch; a **warehouse-load command** that moves successful batches into the star schema in strict order (Type 1 dimensions, fact UPSERT with lineage, watermark, 10 load checks, safe concurrency with extraction); a **read-only reconciliation command** that checks the whole warehouse against every loaded batch and, optionally, the raw-file baseline; a **unit-price view**; a read-only **incremental-load audit view** (one row per batch and load attempt, with watermark movement); verification commands; 714 pytest tests.
+> Phase 7 in the **cloud** (PostgreSQL 16.16): 714/714 tests, twice; the real file loaded as 14 incremental batches (2014–2016, then each month of 2017) reconciles with every baseline figure matching exactly. Phase 6 in the cloud: 684/684 tests, twice. Phase 5 in the cloud: 602/602 tests, twice.
 > Verified (earlier phases): Phases 2 and 3 in the **cloud** and on **local Windows 11** (PostgreSQL 17.12 in Docker, reported by the project owner; Phase 3 at commit `97dc117`). Phase 4 in the **cloud** (PostgreSQL 16.16: 373/373 tests ×2 before the audit fixes, 389/389 after them) and on **local Windows 11** (PostgreSQL 17.12, reported by the project owner: database setup and schema verification passed on the test and main databases, real CSV extraction succeeded with 9,994 valid and 0 rejected records, identical re-run skipped). After the approved audit fixes, the full suite also passed locally: **389/389** on `sales_warehouse_test` (Python 3.13.5), with `init_db --test` and `verify_schema --test` passing.
 
 ---
@@ -79,7 +79,14 @@ Implemented (Phase 6, `python -m src.etl.reconcile_warehouse`):
 - View `warehouse.v_fact_sales_measures` with `unit_price_gross` and `unit_price_net` (safe division, nothing stored)
 - Read-only full-history reconciliation (H01–H09): missing and extra facts, lineage, values against each fact's own batch, latest version across UPSERT history, dimension references, measure identities, totals and the exact raw-file baseline; one read-only snapshot, no locks, nothing written
 
-Still planned: splitting the history into an initial batch and monthly 2017 batches; file archiving; the analytics queries.
+Implemented (Phase 7, incremental data loading):
+
+- The existing batch-based incremental pipeline is documented and tested end to end: identical file `SKIPPED` and nothing new loaded; duplicate Row IDs in a later batch (R12); business-key changes (new dimension member, fact moved, old member kept); an invalid later version rejected while the loaded fact keeps its values and lineage; attribute-only changes (Type 1, fact unchanged, L09 warning)
+- The real file split into 14 batches in a test (2014–2016 plus each month of 2017), loaded in order and reconciled against the exact baseline, then a correction batch: the history still reconciles and the baseline differs exactly by the correction
+- View `audit.v_incremental_load_audit`: one row per batch and load attempt with counts, check codes, errors and the watermark before and after (read-only, derived from the existing tables)
+- Load completion, check and watermark timestamps now record the actual time (`clock_timestamp()`), so `started_at ≤ watermark.updated_at ≤ finished_at`; fact and dimension timestamps are unchanged. Deletions in the source are not detected (a batch is not a full snapshot)
+
+Still planned: a production tool that splits the history into batch files; file archiving; the analytics queries.
 
 Details: [docs/etl_strategy.md](docs/etl_strategy.md)
 
@@ -135,7 +142,7 @@ pytest -m "not integration"        # unit tests; see the setup guide for integra
 ├── sql/ddl/warehouse/   01–06 tables, 07 Unknown members, 08 date dimension, 09 unit-price view
 ├── sql/ddl/audit/       batch_log, rejected_rows, dq_results
 ├── sql/ddl/staging/     stg_sales_raw, typed view + parse functions, stg_sales_clean
-├── sql/ddl/load/        load_log, load_check_results, watermark, fact_sales.batch_id FK
+├── sql/ddl/load/        load_log, load_check_results, watermark, fact_sales.batch_id FK, incremental audit view
 ├── sql/transform/       row rules R01–R13 and clean load (insert-only)
 ├── sql/quality/         B01–B04, W01–W05, I01–I04 (read-only)
 ├── sql/load/            admission (locks, state), dimension and fact UPSERTs, watermark

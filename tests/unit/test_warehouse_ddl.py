@@ -37,6 +37,7 @@ LOAD_FILES = [
     "02_load_check_results.sql",
     "03_watermark.sql",
     "04_fact_sales_batch_fk.sql",
+    "05_v_incremental_load_audit.sql",
 ]
 ALL_SQL = sorted((PROJECT_ROOT / "sql").rglob("*.sql"))
 

@@ -78,7 +78,8 @@ This is the setup actually in use on your PC, reported on 2026-12-24 after runni
 | Phase 5: local verification | ✅ **Verified** (confirmed by you on 2026-12-28; no local test count was provided, so none is recorded; cloud: 602/602 twice) |
 | Phase 5: backup before the first production load | ✅ `backups\sales_warehouse_pre_phase5_20261227_104004.dump` (1,384,532 bytes) on the D drive |
 | Phase 5: first production load (main `sales_warehouse`, from `logs\load_warehouse.log`) | ✅ 2026-12-27: `--list` showed batch 1 `SUCCESS` (9,994 valid) not loaded; `load_warehouse` loaded batch 1 as load 1: **9,994 facts inserted**, L01–L10 all `PASS`; watermark batch 1, last order date 2017-12-30; a re-run reported *Nothing to load* |
-| Phase 6: `init_db`, `verify_schema`, `reconcile_warehouse`, full `pytest` suite | ⏳ **Pending** (cloud: see §8) |
+| Phase 6: local verification | ✅ **Verified** (confirmed by you on 2026-12-28: full test suite passed, `verify_schema` passed on the main database, H01–H09 passed with every baseline figure matching, working tree clean after commit `3d73ed6`; no local test count was provided, so none is recorded). Log evidence: `logs\reconcile_warehouse.log` (2026-12-28 09:47, main database, `--expect-baseline`: H01–H09 `PASS`, read-only) |
+| Phase 7: local verification | ✅ **Verified** (on 2026-12-28 you reported: `init_db --test` and `verify_schema --test` PASSED; full `pytest` suite 713 passed; the new regression test `test_view_watermark_matches_the_real_watermark_after_every_attempt` run separately, 1 passed (the 714-test suite was not run locally in one go); ruff PASSED; `git diff --check` no whitespace errors (only LF/CRLF warnings); on the main database `init_db` and `verify_schema` PASSED and `reconcile_warehouse --expect-baseline` H01–H09 all `PASS` with every original baseline figure matching). Cloud: 714/714, twice (§8). Phase 7 is not committed yet |
 
 **Daily use with this setup:**
 
@@ -92,6 +93,8 @@ python -m src.etl.extract_stage          # Phase 4: stage the raw CSV (an identi
 python -m src.etl.load_warehouse --list  # Phase 5: read-only status of batches, loads and the watermark
 python -m src.etl.load_warehouse         # Phase 5: load pending SUCCESS batches (back up first, §6.2)
 python -m src.etl.reconcile_warehouse    # Phase 6: read-only full-history reconciliation (§6.3)
+# Phase 7: read-only incremental-load history (§6.4), e.g. in psql:
+#   SELECT * FROM audit.v_incremental_load_audit ORDER BY batch_id, load_id;
 # ... work ...
 docker stop sales-warehouse-db           # optional, frees RAM
 ```
@@ -332,7 +335,7 @@ Both methods are **safe to run repeatedly**. They create only what is missing an
 python -m src.database.init_db
 ```
 
-This creates the `sales_warehouse` database (UTF-8) if it is missing, runs `sql/setup/02_create_schemas.sql`, then (since Phase 3) every `sql/ddl/warehouse/NN_*.sql` script in order (star schema tables, Unknown members, date dimension and, since Phase 6, the view `warehouse.v_fact_sales_measures`), then (since Phase 4) the six audit and staging scripts in this fixed order: `audit/01_batch_log`, `staging/01_stg_sales_raw`, `staging/02_v_stg_sales_raw_fields`, `staging/03_stg_sales_clean`, `audit/02_rejected_rows`, `audit/03_dq_results`, and then (since Phase 5) the four load scripts: `load/01_load_log`, `load/02_load_check_results`, `load/03_watermark`, `load/04_fact_sales_batch_fk`. Upgrading an existing database only adds the new objects; existing tables and data are not changed. The foreign key on `fact_sales.batch_id` is added `NOT VALID` and then validated, which fails only if a fact references a batch that does not exist (none can, as nothing has loaded facts before Phase 5).
+This creates the `sales_warehouse` database (UTF-8) if it is missing, runs `sql/setup/02_create_schemas.sql`, then (since Phase 3) every `sql/ddl/warehouse/NN_*.sql` script in order (star schema tables, Unknown members, date dimension and, since Phase 6, the view `warehouse.v_fact_sales_measures`), then (since Phase 4) the six audit and staging scripts in this fixed order: `audit/01_batch_log`, `staging/01_stg_sales_raw`, `staging/02_v_stg_sales_raw_fields`, `staging/03_stg_sales_clean`, `audit/02_rejected_rows`, `audit/03_dq_results`, and then (since Phase 5) the load scripts: `load/01_load_log`, `load/02_load_check_results`, `load/03_watermark`, `load/04_fact_sales_batch_fk` and (since Phase 7) `load/05_v_incremental_load_audit`. Upgrading an existing database only adds the new objects; existing tables and data are not changed. The foreign key on `fact_sales.batch_id` is added `NOT VALID` and then validated, which fails only if a fact references a batch that does not exist (none can, as nothing has loaded facts before Phase 5).
 
 | Option | Effect |
 |---|---|
@@ -478,6 +481,21 @@ python -m src.etl.reconcile_warehouse --test             # same, against sales_w
 
 Phase 6 also adds the view `warehouse.v_fact_sales_measures` (unit prices, nothing stored). `python -m src.database.init_db` creates it; existing tables and data are not changed.
 
+#### 6.4 Incremental-load history (Phase 7)
+
+Phase 7 adds the read-only view `audit.v_incremental_load_audit` (one row per batch and load attempt; columns in [data_model.md](data_model.md) §8.8). `python -m src.database.init_db` (or `--test`) creates it; existing tables and data are not changed and no audit row is rewritten. Query it from psql or any SQL client, for example:
+
+```sql
+SELECT batch_id, extraction_status, load_id, load_status, load_started_at, load_finished_at,
+       facts_inserted, facts_updated, facts_unchanged, failed_check_codes, warning_check_codes,
+       watermark_advanced, previous_watermark_batch_id, new_watermark_batch_id, new_last_order_date
+FROM audit.v_incremental_load_audit
+WHERE source_name = 'superstore'
+ORDER BY batch_id, load_id;
+```
+
+On your main database the load of 2026-12-27 (load 1) was finalised before Phase 7, so its `load_finished_at` is empty (the stored value is earlier than `started_at`); every load after Phase 7 shows its completion time, and `started_at ≤ watermark.updated_at ≤ finished_at` holds for it. Change detection and its limits (deletions are not detected): [etl_strategy.md](etl_strategy.md) §7.3.
+
 **Known limitation:** `CREATE TABLE IF NOT EXISTS` does not change an existing table whose definition differs. `verify_schema` (§7.1) detects such drift. Future structural changes will ship as new numbered `ALTER` scripts.
 
 ### 7. Connectivity Check
@@ -498,7 +516,7 @@ It loads `.env`, connects, runs `SELECT version();` and `SELECT current_database
 
 `echo $LASTEXITCODE` shows the code after the command finishes.
 
-#### 7.1 Schema verification (Phase 3, extended in Phases 4, 5 and 6)
+#### 7.1 Schema verification (Phase 3, extended in Phases 4, 5, 6 and 7)
 
 ```powershell
 python -m src.database.verify_schema          # main database
@@ -512,7 +530,8 @@ Read-only. It compares the live `warehouse` schema with `src/database/schema_spe
 - exactly one Unknown member per non-date dimension;
 - 1,826 contiguous `dim_date` rows;
 - (Phase 4) the 5 audit/staging tables with 33 constraints, 4 foreign keys and their indexes, the view `staging.v_stg_sales_raw_fields` and the 3 parse functions (`ETL objects PASSED`);
-- (Phase 5) the 3 load tables with 15 constraints, 5 foreign keys (including the validated `fk_fact_sales_batch`) and 2 indexes (`Load objects PASSED`).
+- (Phase 5) the 3 load tables with 15 constraints, 5 foreign keys (including the validated `fk_fact_sales_batch`) and 2 indexes (`Load objects PASSED`);
+- (Phase 7) the view `audit.v_incremental_load_audit` and its columns (the load line then ends with `1 view(s)`).
 
 It then prints the row count per table.
 
@@ -544,17 +563,20 @@ pytest -v
 - They create the test database, schemas, warehouse, staging and audit tables if missing, and never drop anything.
 - Row-level tests (constraint and generated-column behaviour) run inside transactions that are **rolled back**, so the test database keeps only the seed data.
 - Phase 4 extraction tests must commit. Every batch they create is recorded the moment its `RUNNING` row exists, and at the end of the session `tests/integration/cleanup.py` removes **only those batches** (and, since Phase 5, their load rows and facts first), after three checks: the configured name ends with `_test`, it is not `DB_NAME`, and the live `current_database()` ends with `_test`. This is the only code in the project that removes rows; it is never used by `src/`.
+- Phase 7 test T7 splits the real raw file into 14 batch files inside the test's own temporary folder (only read from `data\raw\`; nothing is added to the repository).
 - Phase 5 load tests use a unique source name per test (`t5_…`) and, behind the same three checks, remove after each test the loads, facts and test-source watermarks they created, plus dimension rows created during the test that no fact references (never the Unknown members). Concurrency tests use threads and `pg_terminate_backend` on their own connections.
 - Temporary test files go to `.pytest_tmp\` inside the project (git-ignored), not to the C drive.
 - The full extraction tests need `data\raw\superstore_raw.csv`; without it those tests are skipped.
 
-**Expected counts (Phase 6; cloud verification on 2026-12-28, not yet confirmed on your PC):**
+**Expected counts (Phase 7; cloud verification on 2026-12-28):**
 
 | Command | Expected result |
 |---|---|
-| `pytest -m "not integration"` | 498 passed, 186 deselected |
-| `pytest -v` without `TEST_DB_NAME` | 499 passed, 185 skipped (one integration-folder test needs no database) |
-| `pytest -v` with `TEST_DB_NAME=sales_warehouse_test` | **684 passed** (about 4 minutes in the cloud; expect longer on your PC) |
+| `pytest -m "not integration"` | 517 passed, 197 deselected |
+| `pytest -v` without `TEST_DB_NAME` | 518 passed, 196 skipped (one integration-folder test needs no database) |
+| `pytest -v` with `TEST_DB_NAME=sales_warehouse_test` | **714 passed** (1–4 minutes in the cloud; expect longer on your PC) |
+
+On your PC (reported on 2026-12-28) the full suite gave **713 passed**, and `test_view_watermark_matches_the_real_watermark_after_every_attempt`, run separately, gave **1 passed**. The full 714-test suite has not been run locally in one go.
 
 ### 9. Troubleshooting
 
@@ -587,6 +609,8 @@ pytest -v
 | `reconcile_warehouse --expect-baseline` fails only H09 on the test database | The test database does not hold the full raw file | Expected: use `--expect-baseline` only on a warehouse that holds exactly the full file |
 | `reconcile_warehouse` exits 4 with `UndefinedTable` | Phase 5 DDL not applied | `python -m src.database.init_db` (or `--test`) |
 | `verify_schema` reports `missing view warehouse.v_fact_sales_measures` | Phase 6 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
+| `verify_schema` reports `missing view audit.v_incremental_load_audit` | Phase 7 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
+| `load_finished_at` is empty in `audit.v_incremental_load_audit` for an old successful load | The load was finalised before Phase 7, when the stored completion time was the transaction start | Expected; the raw value stays in `audit.load_log`. New loads show their completion time |
 | `verify_schema` reports `missing table audit.load_log` / `watermark` | Phase 5 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
 | `extract_stage` exits 4 with `UndefinedTable … audit.batch_log` | Phase 4 DDL not applied to this database | `python -m src.database.init_db` (or `--test`), then `verify_schema` |
 | `verify_schema` reports a type or constraint `MISMATCH` on an existing table | Table was created earlier with a different definition (`IF NOT EXISTS` doesn't alter it) | Report the output; a numbered `ALTER` script is the fix, never a manual drop |

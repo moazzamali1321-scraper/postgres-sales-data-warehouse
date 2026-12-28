@@ -66,7 +66,8 @@ ETL_DDL_SCRIPTS: tuple[Path, ...] = tuple(
 )
 
 # Phase 5: warehouse-load objects. They reference audit.batch_log, so they run
-# after the ETL DDL (decision P5-05), in this explicit order.
+# after the ETL DDL (decision P5-05), in this explicit order. Phase 7 adds the
+# read-only incremental-load audit view (P7-02) after the tables it reads.
 LOAD_DDL_SCRIPTS: tuple[Path, ...] = tuple(
     PROJECT_ROOT / "sql" / "ddl" / relative
     for relative in (
@@ -74,6 +75,7 @@ LOAD_DDL_SCRIPTS: tuple[Path, ...] = tuple(
         "load/02_load_check_results.sql",
         "load/03_watermark.sql",
         "load/04_fact_sales_batch_fk.sql",
+        "load/05_v_incremental_load_audit.sql",
     )
 )
 

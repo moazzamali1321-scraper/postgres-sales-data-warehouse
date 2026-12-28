@@ -87,12 +87,18 @@ def finish_load(
     dimension_counts: dict[str, Any] | None = None,
     error_message: str | None = None,
 ) -> bool:
-    """Finalise a load that is still RUNNING. Returns False if it is not RUNNING any more."""
+    """Finalise a load that is still RUNNING. Returns False if it is not RUNNING any more.
+
+    ``finished_at`` and ``updated_at`` use ``clock_timestamp()`` (P7-01): for a
+    SUCCESS this runs inside the work transaction, where ``now()`` would be the
+    transaction start, earlier than the load's own ``started_at``.
+    """
     facts = facts or {}
     cur = conn.execute(
         "UPDATE audit.load_log SET status = %s, rows_clean = %s, facts_inserted = %s, facts_updated = %s, "
         "facts_unchanged = %s, facts_stale = %s, dimension_counts = %s, error_message = %s, "
-        "finished_at = now(), updated_at = now() WHERE load_id = %s AND status = 'RUNNING'",
+        "finished_at = clock_timestamp(), updated_at = clock_timestamp() "
+        "WHERE load_id = %s AND status = 'RUNNING'",
         (
             status,
             rows_clean,
@@ -114,7 +120,7 @@ def load_status(conn: psycopg.Connection, load_id: int) -> str | None:
 
 
 def insert_check_results(conn: psycopg.Connection, load_id: int, results: Iterable[LoadCheckResult]) -> None:
-    """Insert one row per check result."""
+    """Insert one row per check result; ``checked_at`` is the actual time (P7-01)."""
     rows = [
         (load_id, r.code, r.name, r.severity, r.status, r.affected_count, Jsonb(_jsonable(r.details)))
         for r in results
@@ -124,8 +130,8 @@ def insert_check_results(conn: psycopg.Connection, load_id: int, results: Iterab
     with conn.cursor() as cur:
         cur.executemany(
             "INSERT INTO audit.load_check_results "
-            "(load_id, check_code, check_name, severity, status, affected_count, details) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            "(load_id, check_code, check_name, severity, status, affected_count, details, checked_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp())",
             rows,
         )
 
