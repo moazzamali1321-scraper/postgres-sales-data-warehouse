@@ -2,7 +2,7 @@
 
 **Project:** PostgreSQL Sales Data Warehouse
 **Phase:** 1 – Project Understanding & Requirements
-**Status:** Approved for design; nothing is implemented yet
+**Status:** Approved; implemented in Phases 3–5. Measure mapping (§3.1), unit-price view and full-history reconciliation (§4) added in Phase 6
 
 ---
 
@@ -97,6 +97,29 @@ Every measure is calculated from `warehouse.fact_sales`. The "Data needed" colum
 | `cost_amount` | `sales_amount − profit_amount` | **Derived** |
 | Profit margin % | `SUM(profit_amount) / SUM(sales_amount) × 100` | Calculated in queries |
 
+### 3.1 Roadmap terms → warehouse columns (Phase 6, P6-01)
+
+The Phase 6 roadmap uses generic names. The warehouse keeps its approved column names and formulas; this table only maps the terms. **No business calculation was changed.**
+
+| Roadmap term | Warehouse column | How it is obtained |
+|---|---|---|
+| `unit_price` (before discount) | `unit_price_gross` in view `warehouse.v_fact_sales_measures` | `gross_sales_amount / quantity` (derived; the source has no price column) |
+| — (price after discount) | `unit_price_net` in the same view | `sales_amount / quantity` |
+| `sales_amount` = quantity × unit_price | `gross_sales_amount` | `sales_amount / (1 − discount_rate)`, rounded to 4 dp (generated column) |
+| `discount` | `discount_amount` | `gross_sales_amount − sales_amount` (generated column) |
+| `net_sales` = sales_amount − discount | **`sales_amount`** | Source `Sales`, which is already net of discount |
+| `cost` | `cost_amount` | `sales_amount − profit_amount` (generated column; the source has no cost) |
+| `profit` = net_sales − cost | `profit_amount` | Source `Profit` |
+
+> **Naming caution:** in this warehouse `sales_amount` is **net** revenue (after discount); the roadmap's `sales_amount` is gross. Use `gross_sales_amount` for revenue before discount.
+
+**Identities** (hold by construction and are checked on every fact by reconciliation check H07):
+
+- `gross_sales_amount − discount_amount = sales_amount`
+- `sales_amount − cost_amount = profit_amount`
+
+Verified on all 9,994 real rows in the cloud (0 exceptions). The pre-discount unit price is constant within every product (see the evidence below), which is why `unit_price_gross` is a meaningful list price.
+
 **Evidence that `Sales` is net of discount.** When the pre-discount unit price is computed as `Sales / (Quantity × (1 − Discount))`, it is **constant for each product** in the file. The only exceptions are the 32 Product IDs that carry two different product names, which are really two products sharing one code (see [source_data.md](source_data.md) §5). If `Sales` were pre-discount, this price would vary with the discount.
 
 **Profit reliability (BR-12).** The source supplies `Profit` directly but no unit cost. Cost is therefore *derived*, not observed. Profit analysis is supported, with one caveat: the dataset is a fictional sample, so margins are illustrative and not real retail economics. 1,871 of the 9,994 lines (18.7%) are loss-making, mostly at high discounts. That is realistic enough to make the discount analysis meaningful.
@@ -105,19 +128,21 @@ Every measure is calculated from `warehouse.fact_sales`. The "Data needed" colum
 
 ## 4. Reconciliation Baseline (raw file)
 
-These figures were calculated with pandas directly from the raw CSV in the **cloud environment**. Later phases will use them as reconciliation targets: after a full load, the warehouse must reproduce them exactly.
+These figures were calculated with pandas directly from the raw CSV in the **cloud environment**. They are the reconciliation targets: after a full load, the warehouse must reproduce them exactly. Since Phase 6, `python -m src.etl.reconcile_warehouse --expect-baseline` (check H09) compares the warehouse with the exact column.
 
-| Metric | Raw-file value |
-|---|---|
-| Order lines | 9,994 |
-| Distinct orders | 5,009 |
-| Total sales (`SUM(Sales)`) | 2,297,200.86 |
-| Total profit (`SUM(Profit)`) | 286,397.02 |
-| Total units (`SUM(Quantity)`) | 37,873 |
-| Average order value | 458.61 |
-| Total gross sales (derived: `SUM(Sales / (1 − Discount))`) | 2,863,935.04 |
-| Total discount amount (derived: gross − sales) | 566,734.1797 |
-| Total cost (derived: `SUM(Sales − Profit)`) | 2,010,803.8386 |
+| Metric | Raw-file value | Exact value (H09) |
+|---|---|---|
+| Order lines | 9,994 | 9994 |
+| Distinct orders | 5,009 | 5009 |
+| Total sales (`SUM(Sales)`) | 2,297,200.86 | 2297200.8603 |
+| Total profit (`SUM(Profit)`) | 286,397.02 | 286397.0217 |
+| Total units (`SUM(Quantity)`) | 37,873 | 37873 |
+| Average order value (`SUM(Sales) / orders`, 2 dp) | 458.61 | 458.61 |
+| Total gross sales (derived: `SUM(Sales / (1 − Discount))`) | 2,863,935.04 | 2863935.0400 |
+| Total discount amount (derived: gross − sales) | 566,734.1797 | 566734.1797 |
+| Total cost (derived: `SUM(Sales − Profit)`) | 2,010,803.8386 | 2010803.8386 |
+
+The exact sales and profit values are the Phase 4 B04 / Phase 5 real-file results (decimal arithmetic in PostgreSQL); the rounded column is unchanged.
 
 The three derived totals were added in Phase 3, calculated with exact decimal arithmetic in the cloud. Rounding each row to 4 decimal places (as the warehouse's generated columns do) changes none of them.
 

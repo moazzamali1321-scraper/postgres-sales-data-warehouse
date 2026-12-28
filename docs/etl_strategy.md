@@ -1,8 +1,8 @@
 # ETL Strategy
 
-**Phase:** 1 – Design (updated in Phase 3 to match the implemented schema, in Phase 4 to match the implemented extraction and staging stage, and in Phase 5 to match the implemented warehouse load).
+**Phase:** 1 – Design (updated in Phase 3 to match the implemented schema, in Phase 4 to match the implemented extraction and staging stage, in Phase 5 to match the implemented warehouse load, and in Phase 6 for the measure mapping and full-history reconciliation).
 
-**Implementation status:** extraction, staging and validation (§3, §4.1, §9.1) are **implemented in Phase 4** (`python -m src.etl.extract_stage`). Dimension and fact loading, the watermark and the load checks (§5–§7, §9.2) are **implemented in Phase 5** as a separate command (`python -m src.etl.load_warehouse`). Batch splitting and file archiving are still deferred.
+**Implementation status:** extraction, staging and validation (§3, §4.1, §9.1) are **implemented in Phase 4** (`python -m src.etl.extract_stage`). Dimension and fact loading, the watermark and the load checks (§5–§7, §9.2) are **implemented in Phase 5** as a separate command (`python -m src.etl.load_warehouse`). The full-history reconciliation (§9.3) is **implemented in Phase 6** (`python -m src.etl.reconcile_warehouse`, read-only). Batch splitting and file archiving are still deferred.
 
 ---
 
@@ -106,18 +106,18 @@ Occurrences are grouped by the **whole-number value** of their trimmed first fie
 
 | Rule | Transformation | Addresses |
 |---|---|---|
-| T-01 | `TRIM` all text; empty strings → `NULL` | general |
-| T-02 | `to_date(order_date, 'FMMM/FMDD/YYYY')`, same for ship date | DQ-12 |
+| T-01 | Trim spaces, tabs, CR and LF at both ends of every value (Phase 1 design: empty strings → `NULL`; as implemented, empty values are **rejected** by R02, so no NULL ever reaches clean staging) | general |
+| T-02 | Strict M/D/YYYY parse of order and ship date (`staging.try_parse_mdy_date`; designed as `to_date(…, 'FMMM/FMDD/YYYY')`) | DQ-12 |
 | T-03 | `LPAD(postal_code, 5, '0')` | DQ-02 |
 | T-04 | Cast `Row ID`, `Quantity` → integer; `Sales`, `Discount`, `Profit` → numeric | type safety |
 | T-05 | Convert from Windows-1252 to UTF-8 (handled by `COPY … ENCODING`) | DQ-03 |
 | T-06 | `gross_sales_amount = sales / (1 − discount)`. **Computed by PostgreSQL** (STORED generated column on `fact_sales`); not calculated in the transform | BR-11 |
 | T-07 | `discount_amount = gross_sales_amount − sales`. **Computed by PostgreSQL** (generated column) | BR-11 |
 | T-08 | `cost_amount = sales − profit`. **Computed by PostgreSQL** (generated column) | BR-12 |
-| T-09 | `date_key = to_char(date, 'YYYYMMDD')::int` for order and ship date | dim_date lookup |
+| T-09 | `date_key` = YYYYMMDD integer for order and ship date (implemented as `EXTRACT(YEAR)*10000 + EXTRACT(MONTH)*100 + EXTRACT(DAY)`, equivalent to `to_char(date, 'YYYYMMDD')::int`) | dim_date lookup |
 | T-10 | In-batch dedup (Phase 1 design: `DISTINCT ON (source_row_id)`, highest `source_line_no`). **As implemented in Phase 4: rule R12** (§3.4), ordered by `source_record_no` | duplicate handling |
 
-**Phase 4 status:** T-01 (trimming; required values are rejected by R02 rather than set to NULL), T-02 (strict M/D/YYYY parsing, implemented without `to_date`), T-03 (padding of 4-digit codes), T-04 (validated casts) and T-05 (Windows-1252 decoding, done in Python) are implemented in the staging view and `stg_sales_clean`. T-10 is implemented as rule R12 (§3.4), which differs from the Phase 1 design in three ways: occurrences are ordered by `source_record_no` (the record's position in the file, which is also the order of its starting line) rather than `source_line_no`; Row IDs are compared by trimmed whole-number value, and malformed records whose first field parses take part (decisions V1, V2); every earlier occurrence is **rejected and listed** in `rejected_rows` instead of being silently dropped by `DISTINCT ON`, and if the latest occurrence is itself invalid, that Row ID gets no clean row. T-06–T-09 belong to the warehouse load.
+**Phase 4 status:** T-01 (trimming; required values are rejected by R02 rather than set to NULL), T-02 (strict M/D/YYYY parsing, implemented without `to_date`), T-03 (padding of 4-digit codes), T-04 (validated casts) and T-05 (Windows-1252 decoding, done in Python) are implemented in the staging view and `stg_sales_clean`. T-10 is implemented as rule R12 (§3.4), which differs from the Phase 1 design in three ways: occurrences are ordered by `source_record_no` (the record's position in the file, which is also the order of its starting line) rather than `source_line_no`; Row IDs are compared by trimmed whole-number value, and malformed records whose first field parses take part (decisions V1, V2); every earlier occurrence is **rejected and listed** in `rejected_rows` instead of being silently dropped by `DISTINCT ON`, and if the latest occurrence is itself invalid, that Row ID gets no clean row. T-06–T-08 are the warehouse's generated columns (Phase 3) and T-09 is part of the warehouse load (Phase 5, `sql/load/07_classify_fact_rows.sql`); all are implemented. Phase 6 maps the roadmap's measure names onto these columns without changing them ([business_requirements.md](business_requirements.md) §3.1).
 
 The transform therefore produces only the source measures (`sales`, `quantity`, `discount`, `profit`); the three derived measures are always consistent with them. Formulas confirmed in Phase 3 against `business_requirements.md` §3 (Sales is net of discount).
 
@@ -212,7 +212,7 @@ flowchart LR
 | File | Same file delivered twice | SHA-256 registry in `audit.batch_log`, so the batch is `SKIPPED` |
 | Batch | Same `Row ID` twice within one file | Rule **R12** (§3.4, implemented in Phase 4): only the occurrence with the highest `source_record_no` can be clean (and only if it passes every rule); every earlier occurrence is kept in raw staging and listed in `rejected_rows` with R12 |
 | Across batches | Same `Row ID` in a later file (overlap or replay) | `ON CONFLICT (source_row_id) DO UPDATE` |
-| Dimensions | Same business key in many rows | `SELECT DISTINCT` + `ON CONFLICT` on the business key |
+| Dimensions | Same business key in many rows | `DISTINCT ON (business key)` choosing the latest order (ties: highest `source_record_no`), then `ON CONFLICT` on the business key (§5) |
 | Content | Identical lines with **different** Row IDs (DQ-06: Row IDs 3406/3407) | **Approved (DQ-06):** both rows are loaded, because Row ID is the record identity. Check **W01** (Phase 4; designed as DQ-C09) records a **warning** listing the Row IDs. Neither row is deleted or merged |
 
 ---
@@ -255,9 +255,34 @@ Every load attempt writes one `audit.load_check_results` row per check that ran:
 
 DQ-C01–C07 and DQ-C09 are covered by the extraction checks (§9.1). DQ-C13 (PK, FK and business-key integrity) is enforced by the warehouse constraints themselves.
 
-**Results on the real Sample Superstore file (cloud):** first load of the full-file batch: all checks `PASS`; 9,994 facts inserted; dimension rows added 793 customers, 1,894 products, 632 locations, 4 ship modes; totals sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, 5,009 orders; watermark `last_order_date` 2017-12-30. The first production load on the local main database has **not** been run.
+**Results on the real Sample Superstore file (cloud):** first load of the full-file batch: all checks `PASS`; 9,994 facts inserted; dimension rows added 793 customers, 1,894 products, 632 locations, 4 ship modes; totals sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, 5,009 orders; watermark `last_order_date` 2017-12-30. **Local main database (your PC):** the production load ran on 2026-12-27 with the same result: 9,994 facts inserted, all checks `PASS`, watermark 2017-12-30 (`logs/load_warehouse.log`).
 
-Full-history reconciliation (after all batches are loaded) must match the raw-file baseline in [business_requirements.md](business_requirements.md) §4.
+Full-history reconciliation (after all batches are loaded) must match the raw-file baseline in [business_requirements.md](business_requirements.md) §4; implemented in Phase 6 (§9.3).
+
+### 9.3 Full-history reconciliation (implemented in Phase 6)
+
+`python -m src.etl.reconcile_warehouse [--test] [--expect-baseline]` checks the **current** warehouse against **all** successfully loaded batches of the source, across UPSERT history. It is strictly read-only: one `REPEATABLE READ READ ONLY` transaction (one consistent snapshot; PostgreSQL rejects any write), always rolled back; no advisory lock, no `lock_timeout` change, nothing written to any table (no `audit` row, no `updated_at`). It finally confirms that the transaction was never assigned a transaction id (PostgreSQL assigns one only when something is written). It therefore runs safely while a load or an extraction holds its locks.
+
+**Scope** (identical in every script, `sql/reconcile/h01`–`h09`):
+- *loaded batches* = batches of the source with at least one `SUCCESS` load (normal or reprocess);
+- *eligible Row IDs* = the **distinct** Row IDs of those batches' clean rows, so an earlier version of a Row ID is history, never a missing fact;
+- *facts in scope* = facts whose `batch_id` belongs to the source, or is NULL.
+
+| Code | Severity | Rule |
+|---|---|---|
+| H01 | Blocking | Missing facts: every eligible Row ID has a current fact |
+| H02 | Blocking | Extra facts: no fact for a Row ID that no loaded batch delivered |
+| H03 | Blocking | Lineage: each fact's `batch_id` is a loaded batch of the source that contains its Row ID (`no_batch`, `batch_not_loaded`, `row_not_in_batch`) |
+| H04 | Blocking | Values: each fact equals the clean row of **its recorded batch**: order ID, both date keys, business keys read back through the dimensions, quantity, sales, discount, profit (counts per column) |
+| H05 | Blocking | Latest version: no loaded batch **after** the fact's batch holds different values for the Row ID (a later identical row is a no-op, so the fact keeps its earlier batch, as in §6) |
+| H06 | Blocking | References: no Unknown (−1) or dangling dimension key and no date key outside `dim_date` (the foreign keys already prevent dangling keys; this is defence in depth) |
+| H07 | Blocking | Identities: `gross = ROUND(sales/(1−discount),4)`, `gross − discount_amount = sales`, `sales − cost = profit` |
+| H08 | Info | Totals: facts, orders, sales, profit, quantity, gross, discount, cost, average order value, scope counts |
+| H09 | Blocking, only with `--expect-baseline` | The totals equal the exact raw-file baseline ([business_requirements.md](business_requirements.md) §4); use it only when the warehouse holds exactly the full raw file |
+
+Each result is logged with its details (counts and up to 10 example Row IDs) to the console and `logs/reconcile_warehouse.log`. Exit codes: **0** all checks passed; **1** configuration error; **2** cannot connect; **3** a check failed (or a write was detected); **4** unexpected error (for example the load tables are missing: run `init_db`).
+
+**Results on the real Sample Superstore file (cloud):** the full-file load followed by a forced replay batch and a reprocess: all nine checks `PASS` with `--expect-baseline`; every baseline metric matches exactly; no transaction id assigned.
 
 ---
 
@@ -297,7 +322,7 @@ Full-history reconciliation (after all batches are loaded) must match the raw-fi
 | R-01 | The raw source file is **never modified**. Every correction is a documented transformation (§4) applied to staged copies |
 | R-02 | Incremental loads are **idempotent**: re-running any batch creates no duplicates (§7, §8) |
 | R-03 | Late-arriving rows are flagged (DQ-C10, implemented as L08) and UPSERTed, never silently dropped (§7) |
-| R-04 | Source-to-warehouse reconciliation (DQ-C11, DQ-C12; implemented as L05–L07) is mandatory for every batch, plus a full-history check |
+| R-04 | Source-to-warehouse reconciliation (DQ-C11, DQ-C12; implemented as L05–L07) is mandatory for every batch, plus a full-history check (implemented in Phase 6 as H01–H09, §9.3) |
 | R-05 | Product business key = (`product_id`, `product_name`) for the dimension UPSERT and the fact lookup (re-verified in Phase 3: 32 IDs carry two distinct, concurrently sold products) |
 | R-06 | DQ-06 duplicates (Row IDs 3406/3407) are both loaded, with a warning (same decision as A-05 in PROJECT_PROGRESS.md; implemented in Phase 4 as check W01) |
 | R-07 | Cloud test results and local Windows results are reported separately |

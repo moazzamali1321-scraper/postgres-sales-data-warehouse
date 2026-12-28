@@ -1,10 +1,10 @@
 # Data Model – Star Schema
 
-**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25). Load tables and the `fact_sales.batch_id` foreign key (§8.7) implemented in Phase 5 (2026-12-27).
+**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25). Load tables and the `fact_sales.batch_id` foreign key (§8.7) implemented in Phase 5 (2026-12-27). Measure mapping and the unit-price view `warehouse.v_fact_sales_measures` (§4.1) added in Phase 6 (2026-12-28).
 **Target schema:** `warehouse` (PostgreSQL)
 **DDL:** [`sql/ddl/warehouse/`](../sql/ddl/warehouse/) · **Machine-readable spec:** [`src/database/schema_spec.py`](../src/database/schema_spec.py) · **Check:** `python -m src.database.verify_schema`
 
-> **Status:** tables, constraints, indexes, Unknown members and the date dimension are created. Verified in the cloud (PostgreSQL 16.16); **local verification (PostgreSQL 17.12) is pending**. No source data is loaded yet.
+> **Status:** tables, constraints, indexes, Unknown members and the date dimension are created and verified in the cloud (PostgreSQL 16.16) and locally (PostgreSQL 17.12, Phases 3–5, as you reported). The main database was populated by the Phase 5 production load on 2026-12-27 (9,994 facts; evidence: `logs/load_warehouse.log` on the D drive). The Phase 6 view is verified in the cloud; its local verification is pending.
 
 ---
 
@@ -270,6 +270,31 @@ How `-1` gets into a `GENERATED ALWAYS` column without weakening it:
 | quantity, sales, gross sales, discount amount, profit, cost | ✅ Fully additive |
 | discount_rate | ❌ Non-additive: report as a weighted average (`SUM(discount_amount)/SUM(gross_sales_amount)`) |
 | AOV, margin % | ❌ Ratios: always computed from additive sums, never stored |
+| unit_price_gross, unit_price_net (view) | ❌ Per-line ratios: average them as `SUM(gross_sales_amount)/SUM(quantity)` or `SUM(sales_amount)/SUM(quantity)`, never by summing |
+
+### 4.1 Measure mapping and unit-price view (Phase 6)
+
+Roadmap terms map onto the existing columns without renaming anything ([business_requirements.md](business_requirements.md) §3.1):
+
+| Roadmap term | Warehouse column |
+|---|---|
+| `unit_price` | `unit_price_gross` (view) |
+| `sales_amount` (= quantity × unit_price) | `gross_sales_amount` |
+| `discount` | `discount_amount` |
+| `net_sales` | `sales_amount` (net of discount, as delivered by the source) |
+| `cost` | `cost_amount` |
+| `profit` | `profit_amount` |
+
+Identities: `gross_sales_amount − discount_amount = sales_amount` and `sales_amount − cost_amount = profit_amount` (checked by reconciliation check H07).
+
+**`warehouse.v_fact_sales_measures`** (`sql/ddl/warehouse/09_v_fact_sales_measures.sql`, created by `init_db`, checked by `verify_schema`): one row per `fact_sales` row with the keys, all measures and
+
+| Column | Expression |
+|---|---|
+| `unit_price_gross` | `gross_sales_amount / NULLIF(quantity, 0)` |
+| `unit_price_net` | `sales_amount / NULLIF(quantity, 0)` |
+
+Nothing is stored and `fact_sales` is unchanged. `NULLIF` makes the division safe (a zero quantity would give NULL); `ck_fact_sales_quantity` already guarantees `quantity > 0`. The prices are not rounded (exact formulas); round for display only. Real data (cloud): row 1 gives 130.98 for both prices (no discount); `unit_price_gross × quantity = gross_sales_amount` on all 9,994 rows.
 
 ---
 

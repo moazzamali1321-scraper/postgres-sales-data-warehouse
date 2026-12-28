@@ -2,7 +2,7 @@
 
 **Project:** PostgreSQL Sales Data Warehouse
 **Location:** `D:\postgres-sales-data-warehouse`
-**Last updated:** 2026-12-27
+**Last updated:** 2026-12-28
 
 ---
 
@@ -14,16 +14,81 @@
 | 2 | Environment & Database Setup | ✅ **Completed**: cloud verified and locally verified (2026-12-24) | ✅ 52/52 pytest passed (×2 runs) + CLI checks (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you): 41 unit + all integration tests passed, connection check passed (PostgreSQL 17.12 in Docker) |
 | 3 | Data Warehouse Design & Schema Implementation | ✅ **Completed and locally verified** — commit `97dc117` | ✅ 173/173 pytest passed (×2 runs, plus 173/173 on a brand-new database) + `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you), commit `97dc117` |
 | 4 | Data Extraction & Staging | ✅ **Completed: cloud verified and locally verified** (2026-12-26) | ✅ 373/373 pytest passed (×2 runs) before the audit fixes; **389/389** after them + real-file extraction, `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you, PostgreSQL 17.12): `init_db` + `verify_schema` PASSED on the test and main databases; real CSV extraction `SUCCESS` (9,994 read / staged / valid, 0 rejected); identical re-run `SKIPPED`. After the audit fixes: `init_db --test` + `verify_schema --test` PASSED and the full pytest suite **389 passed** on `sales_warehouse_test` |
-| 5 | Warehouse Loading | 🟡 **Implemented and cloud verified** (2026-12-27); not committed | ✅ **602/602** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real-file load with exact totals (PostgreSQL 16.16) | ⏳ **Pending** (run by you). First production load **not run** |
-| 6+ | Defined by future phase prompts | ⏸️ Not started | – | – |
+| 5 | Warehouse Loading | ✅ **Completed: cloud verified and locally verified** — commit `a6daf45` | ✅ **602/602** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real-file load with exact totals (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (confirmed by you on 2026-12-28; no local test count was provided, so none is recorded). Production load on the main database 2026-12-27: 9,994 facts, L01–L10 all `PASS` (from `logs\load_warehouse.log`) |
+| 6 | Data Transformation & Warehouse Loading | 🟡 **Implemented and cloud verified** (2026-12-28); not committed | ✅ **684/684** pytest passed (×2 runs) + view DDL ×2, `verify_schema` PASSED, real-file reconciliation with exact baseline (PostgreSQL 16.16) | ⏳ **Pending** (run by you) |
+| 7+ | Defined by future phase prompts | ⏸️ Not started | – | – |
 
 > **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" = run by you on the Windows 11 PC and reported back. Claude cannot execute commands on that machine, so local results are recorded **as you reported them**.
 
 ---
 
-## Phase 5 – Warehouse Loading 🟡 implemented and cloud verified (2026-12-27); local verification pending
+## Phase 6 – Data Transformation & Warehouse Loading 🟡 implemented and cloud verified (2026-12-28); local verification pending
 
-**Objective:** Load successful extraction batches from clean staging into the star schema: Type 1 dimensions, fact UPSERT with lineage, watermark, load checks, safe concurrency with extraction, and reprocessing of the latest batch. Implemented exactly as the approved final technical design (P5-01 … P5-16, checks L01–L10). **The first production load into the main database was not run** (it needs your go-ahead and a backup first). Nothing has been committed or pushed.
+**Objective:** Close the Phase 6 roadmap (cleaning, NULL handling, duplicates, type conversions, business calculations, dimension and fact loading, SQL transformations). The gap analysis (2026-12-28, approved) found that cleaning, NULL handling, duplicates, conversions, dimension and fact loading and the SQL transformations were already complete (Phases 3–5). Phase 6 therefore adds only the approved scope P6-01 … P6-05; nothing in Phases 1–5 was rebuilt, and no production data was touched. Nothing has been committed or pushed.
+
+### Approved scope applied
+
+| # | Item | Implementation |
+|---|---|---|
+| P6-01 | Measure mapping | Roadmap terms mapped onto the existing columns in [business_requirements.md](docs/business_requirements.md) §3.1 and [data_model.md](docs/data_model.md) §4.1; identities `gross_sales_amount − discount_amount = sales_amount` and `sales_amount − cost_amount = profit_amount` documented. No column renamed, no formula changed |
+| P6-02 | Unit-price view | `sql/ddl/warehouse/09_v_fact_sales_measures.sql`: `warehouse.v_fact_sales_measures` with `unit_price_gross = gross_sales_amount / NULLIF(quantity, 0)` and `unit_price_net = sales_amount / NULLIF(quantity, 0)`. Nothing stored; `fact_sales` unchanged. Applied by `init_db` (warehouse script 09) and checked by `verify_schema` (`WAREHOUSE_VIEWS`) |
+| P6-03 | Full-history reconciliation | `python -m src.etl.reconcile_warehouse [--test] [--expect-baseline]`; checks H01–H09 in `sql/reconcile/` ([etl_strategy.md](docs/etl_strategy.md) §9.3). Eligible Row IDs = distinct Row IDs of successfully loaded batches; each fact compared with the clean row of its recorded batch; later loaded versions must not differ. One `REPEATABLE READ READ ONLY` transaction, rolled back; no advisory locks; read-only evidence = no transaction id assigned. Exit codes 0/1/2/3/4 |
+| P6-04 | Tests | `tests/unit/test_reconcile_rules.py`, `tests/integration/test_reconcile_warehouse.py`, plus the view in `test_warehouse_ddl.py` |
+| P6-05 | Documentation | Stale statements C3–C6 corrected; Phase 5 local verification recorded from your confirmation and the log evidence only |
+| P6-06 | Out of scope | Batch splitting, replay file and analytical queries not implemented |
+
+### Deliverables
+
+| File | Status | Purpose |
+|---|---|---|
+| `sql/ddl/warehouse/09_v_fact_sales_measures.sql` | new | Unit-price view |
+| `sql/reconcile/h01`–`h09` (9 files) | new | Reconciliation checks (read-only, one row `(affected_count, details)` each) |
+| `src/etl/reconcile_warehouse.py` | new | Check registry, baseline constants, read-only runner and CLI |
+| `tests/unit/test_reconcile_rules.py`, `tests/integration/test_reconcile_warehouse.py` | new | Unit and integration tests |
+| `src/database/schema_spec.py`, `src/database/verify_schema.py` | modified | `WAREHOUSE_VIEWS` spec; view check in `verify_warehouse`; view count in the PASSED line |
+| `tests/unit/test_warehouse_ddl.py` | modified | Script 09 in the expected list; view columns and safe-division test |
+| `sql/ddl/warehouse/06_fact_sales.sql` | modified (comments only) | C5: stale `batch_id` and "future UPSERT" comments; the column comment now equals the one `load/04` sets |
+| `docs/business_requirements.md`, `data_model.md`, `etl_strategy.md`, `architecture.md`, `environment_setup.md`, `README.md`, this file | modified | P6-01 mapping, exact baseline column, §9.3, C3–C6 corrections, Phase 6 status |
+
+### Cloud verification (Claude, PostgreSQL 16.16, Python 3.13.18)
+
+| Check | Result |
+|---|---|
+| View DDL applied twice (`init_db --test` ×2, and twice via psql on the scratch database) | ✅ no errors; `verify_schema --test` PASSED (warehouse, ETL objects, Load objects) |
+| `pytest` full suite on `sales_warehouse_test` | ✅ **684 passed, 0 failed, 0 skipped**, run 1 (234.9 s) and run 2 (238.8 s) |
+| `pytest -m "not integration"` | ✅ 498 passed, 186 deselected |
+| `pytest` without a test database | ✅ 499 passed, 185 skipped (one integration-folder test needs no database); run with `--basetemp` on local disk (see *Issues*) |
+| Test database after each run | ✅ clean: 0 facts, 0 loads, 0 watermarks, only the Unknown members |
+| Lint (ruff E/F/W/I/B/UP, line length 120) and `git diff --no-index --check` | ✅ clean |
+| Phase 1–5 regression | ✅ all earlier tests pass; no Phase 4/5 production file changed (diff against `a6daf45`) |
+
+**Real Sample Superstore reconciliation (cloud scratch database `p5_smoke_test`: full-file load, forced replay batch, reprocess):** `reconcile_warehouse --expect-baseline` exit 0; H01–H09 all `PASS`; 2 loaded batches, 9,994 eligible Row IDs, 9,994 facts; every baseline metric matches exactly (sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, orders 5,009, gross 2,863,935.04, discount 566,734.1797, cost 2,010,803.8386, AOV 458.61); no transaction id assigned. View: 9,994 rows; row 1 unit prices 130.98; `unit_price_gross × quantity = gross_sales_amount` on every row.
+
+### Issues found and resolved
+
+| Issue | Resolution |
+|---|---|
+| Two test expectations of my own were wrong while writing the suite (a 2030 order date tripped the ship-after-order check before the FK under test; PostgreSQL divides `numeric` to 16 decimals) | Tests corrected; the code was right |
+| Cloud only: a third pytest run in a row reported 79 *setup* errors (`File exists: .pytest_tmp`) because the cloud output folder is a network mount that could not delete two leftover temp folders | Environment, not code: the same run with `--basetemp` on local disk passed with 0 errors. Does not apply to your PC; no project file changed |
+
+### Limitations
+
+- Local verification of Phase 6 is pending (see *Local steps*).
+- `--expect-baseline` is meaningful only while the warehouse holds exactly the full raw file; after future incremental batches the baseline will legitimately differ.
+- Reconciliation scope is one source (Superstore); facts with `batch_id` NULL count as in scope for every source.
+- Dangling dimension or date keys cannot be created (the foreign keys reject them), so H06 is tested for Unknown (−1) references and the FK behaviour only.
+
+### Local steps (for you; not run by Claude)
+
+1. `python -m src.database.init_db --test` then `python -m src.database.verify_schema --test` (the warehouse line ends with `1 view(s)`).
+2. `python -m pytest -v` (expect **684 passed** on `sales_warehouse_test`).
+3. `python -m src.database.init_db` (adds only the view), `python -m src.database.verify_schema`, then `python -m src.etl.reconcile_warehouse --expect-baseline` on the main database (expect exit 0, H01–H09 `PASS`). The reconciliation changes nothing, so no backup is needed for it.
+
+---
+
+## Phase 5 – Warehouse Loading ✅ cloud verified and locally verified — commit `a6daf45`
+
+**Objective:** Load successful extraction batches from clean staging into the star schema: Type 1 dimensions, fact UPSERT with lineage, watermark, load checks, safe concurrency with extraction, and reprocessing of the latest batch. Implemented exactly as the approved final technical design (P5-01 … P5-16, checks L01–L10). Committed as `a6daf45`. The first production load was run by you on 2026-12-27 after a backup (see *Local Windows verification* below).
 
 ### Approved decisions applied
 
@@ -101,18 +166,21 @@
 
 ### Limitations
 
-- Local Windows verification of Phase 5 is pending, and the **first production load has not been run** (see *Local steps* below; back up first).
 - One source format (Superstore); multi-source loads would share `fact_sales.source_row_id`, which is unique across sources.
 - Batch splitting (initial + monthly batches) and file archiving are still deferred (P5-14).
 - After an orphaned `RUNNING` batch the loader refuses until an extraction run marks it `FAILED` (by design: nothing is skipped).
 - The cloud test database still holds the two batches from Claude's first manual Phase 4 run (cloud only).
 
-### Local steps (for you; not run by Claude)
+### Local Windows verification (you; recorded 2026-12-28)
 
-1. `python -m src.database.init_db --test` then `python -m src.database.verify_schema --test` (expect `Load objects PASSED`).
-2. `python -m pytest -v` (expect **602 passed** on `sales_warehouse_test`).
-3. Back up the main database to `D:\postgres-sales-data-warehouse\backups\` ([environment_setup.md](docs/environment_setup.md) §6.2).
-4. Only then: `python -m src.database.init_db`, `python -m src.database.verify_schema`, `python -m src.etl.load_warehouse --list`, `python -m src.etl.load_warehouse`.
+Recorded only from your confirmation and the evidence on the D drive; Claude cannot run commands on your PC.
+
+| Item | Evidence | Status |
+|---|---|---|
+| Phase 5 local verification (test database, test suite) | Your confirmation on 2026-12-28 ("Phase 5 is already locally verified") | ✅ Verified; **no local test count was provided, so none is recorded** |
+| Commit | `.git/refs/heads/master` = `a6daf45` | ✅ |
+| Backup before the production load | `backups\sales_warehouse_pre_phase5_20261227_104004.dump`, 1,384,532 bytes | ✅ |
+| Production load (main `sales_warehouse`, `sales_admin@localhost:5433`) | `logs\load_warehouse.log`, 2026-12-27 10:43–10:45: `--list` (batch 1 `SUCCESS`, 9,994 valid, not loaded; batch 2 `SKIPPED`) → load 1 for batch 1: L01–L10 all `PASS`, **9,994 facts inserted**, 0 updated, 0 unchanged → `--list`: watermark batch 1 (load 1), last order date 2017-12-30 → re-run: *Nothing to load* | ✅ |
 
 ---
 
@@ -576,3 +644,6 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | 2026-12-26 | 4 | Read-only implementation audit: no critical defects; M1–M4 and L4 approved and fixed (exit-code handling, conditional batch finalisation, 16 new tests, append-only and SQL-comment wording). Cloud: 389/389 passed |
 | 2026-12-26 | 4 | Post-fix review approved with minor recommendations. **Audit fixes locally verified** (reported by you): `init_db --test` + `verify_schema --test` PASSED, `pytest -v` 389 passed in 670.43 s, `git diff --check` clean. Test counts in the docs updated to 389. Not yet committed |
 | 2026-12-27 | 5 | Phase 5 implemented (approved final design P5-01…P5-16): load DDL (4 scripts), load SQL (11) and load checks (10), `src/etl` loader modules and CLI, `verify_load`, P5-12 cleanup, 213 new tests (602 total); docs updated. Cloud-verified (602/602 ×2, real-file load with exact totals); local pending; first production load not run; not committed |
+| 2026-12-27 | 5 | **Phase 5 committed** (`a6daf45`); production load run by you after a backup: 9,994 facts, all load checks `PASS` (from `logs/load_warehouse.log`) |
+| 2026-12-28 | 6 | Read-only Phase 6 gap analysis approved: tasks A–D, F, H already complete; E and G partially (measure naming, full-history reconciliation) |
+| 2026-12-28 | 6 | Phase 6 implemented (P6-01…P6-05): measure mapping, view `v_fact_sales_measures`, read-only `reconcile_warehouse` (H01–H09), 82 new tests (684 total), stale docs C3–C6 corrected, Phase 5 local evidence recorded. Cloud-verified (684/684 ×2); local pending; not committed |

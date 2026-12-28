@@ -21,6 +21,7 @@ EXPECTED_FILES = [
     "06_fact_sales.sql",
     "07_seed_unknown_members.sql",
     "08_populate_dim_date.sql",
+    "09_v_fact_sales_measures.sql",
 ]
 ETL_FILES = [
     "01_batch_log.sql",
@@ -143,6 +144,17 @@ def test_every_spec_object_is_named_in_the_ddl():
         assert f"CONSTRAINT {name} FOREIGN KEY" in ddl
     for name in spec.SECONDARY_INDEXES:
         assert f"CREATE INDEX IF NOT EXISTS {name} " in ddl
+    for view, columns in spec.WAREHOUSE_VIEWS.items():
+        assert f"CREATE OR REPLACE VIEW {view} AS" in ddl
+        for column in columns:
+            assert re.search(rf"\b{column}\b", ddl), f"{view}.{column} missing from DDL"
+
+
+def test_unit_price_view_uses_safe_division_and_stores_nothing():
+    code = _without_comments(_sql("09_v_fact_sales_measures.sql"))
+    assert "f.gross_sales_amount / NULLIF(f.quantity, 0) AS unit_price_gross" in code
+    assert "f.sales_amount / NULLIF(f.quantity, 0)       AS unit_price_net" in code
+    assert not re.search(r"\b(INSERT|UPDATE|ALTER|CREATE TABLE)\b", code)
 
 
 def test_dim_date_population_range_and_iso_fields():

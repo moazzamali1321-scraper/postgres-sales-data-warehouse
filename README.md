@@ -2,9 +2,9 @@
 
 A data engineering portfolio project that builds a **star-schema sales data warehouse** in PostgreSQL. It has a Python-orchestrated ETL pipeline, **incremental loading**, UPSERT-based deduplication, data quality checks, reconciliation and pytest coverage.
 
-> **Current status: Phase 5 (warehouse loading) is implemented and verified in the cloud; local Windows verification is pending.** The first production load into the main database has **not** been run yet.
-> Available now: validated configuration and connection module; idempotent setup of the database, schemas, the **star schema** (5 dimensions + `fact_sales`), the **staging and audit tables** and the **load tables**; an **extraction command** that stages every raw CSV record with its decoded field values unchanged (JSONB arrays), applies 7 file checks, 13 row rules and 4 blocking reconciliation checks (including exact totals), and logs every batch; a **warehouse-load command** that moves successful batches into the star schema in strict order (Type 1 dimensions, fact UPSERT with lineage, watermark, 10 load checks, safe concurrency with extraction); verification commands; 602 pytest tests.
-> Phase 5 in the **cloud** (PostgreSQL 16.16): 602/602 tests, twice; the real file loads 9,994 facts with exact totals.
+> **Current status: Phase 6 (data transformation & warehouse loading: measure mapping, unit-price view, full-history reconciliation) is implemented and verified in the cloud; local Windows verification of Phase 6 is pending.** Phase 5 is locally verified (confirmed by the project owner) and the main warehouse is populated: the production load on 2026-12-27 inserted 9,994 facts with all 10 load checks passing (`logs/load_warehouse.log`).
+> Available now: validated configuration and connection module; idempotent setup of the database, schemas, the **star schema** (5 dimensions + `fact_sales`), the **staging and audit tables** and the **load tables**; an **extraction command** that stages every raw CSV record with its decoded field values unchanged (JSONB arrays), applies 7 file checks, 13 row rules and 4 blocking reconciliation checks (including exact totals), and logs every batch; a **warehouse-load command** that moves successful batches into the star schema in strict order (Type 1 dimensions, fact UPSERT with lineage, watermark, 10 load checks, safe concurrency with extraction); a **read-only reconciliation command** that checks the whole warehouse against every loaded batch and, optionally, the raw-file baseline; a **unit-price view**; verification commands; 684 pytest tests.
+> Phase 6 in the **cloud** (PostgreSQL 16.16): 684/684 tests, twice; the real file reconciles with every baseline figure matching exactly. Phase 5 in the cloud: 602/602 tests, twice.
 > Verified (earlier phases): Phases 2 and 3 in the **cloud** and on **local Windows 11** (PostgreSQL 17.12 in Docker, reported by the project owner; Phase 3 at commit `97dc117`). Phase 4 in the **cloud** (PostgreSQL 16.16: 373/373 tests ×2 before the audit fixes, 389/389 after them) and on **local Windows 11** (PostgreSQL 17.12, reported by the project owner: database setup and schema verification passed on the test and main databases, real CSV extraction succeeded with 9,994 valid and 0 rejected records, identical re-run skipped). After the approved audit fixes, the full suite also passed locally: **389/389** on `sales_warehouse_test` (Python 3.13.5), with `init_db --test` and `verify_schema --test` passing.
 
 ---
@@ -73,6 +73,12 @@ Implemented (Phase 5, warehouse load, `python -m src.etl.load_warehouse`):
 - Watermark (`last_loaded_batch_id`, `last_order_date`) advanced in the same transaction; late-arriving rows (older than the last order date minus `ETL_LOOKBACK_DAYS`) are flagged, never dropped
 - Concurrency-safe: loader lock, a shared transaction-level lock on the extraction key, a locked watermark row, explicit `READ COMMITTED` and lock timeouts; tested with threads, killed connections and timeouts
 
+Implemented (Phase 6, `python -m src.etl.reconcile_warehouse`):
+
+- Roadmap measure terms mapped onto the existing columns without renaming anything (`sales_amount` is **net** of discount; `gross_sales_amount − discount_amount = sales_amount`; `sales_amount − cost_amount = profit_amount`)
+- View `warehouse.v_fact_sales_measures` with `unit_price_gross` and `unit_price_net` (safe division, nothing stored)
+- Read-only full-history reconciliation (H01–H09): missing and extra facts, lineage, values against each fact's own batch, latest version across UPSERT history, dimension references, measure identities, totals and the exact raw-file baseline; one read-only snapshot, no locks, nothing written
+
 Still planned: splitting the history into an initial batch and monthly 2017 batches; file archiving; the analytics queries.
 
 Details: [docs/etl_strategy.md](docs/etl_strategy.md)
@@ -111,11 +117,12 @@ pip install -r requirements.txt
 Copy-Item .env.example .env        # then edit .env with your connection details
 python -m src.database.init_db     # database + schemas + star schema + staging/audit/load (safe to re-run)
 python -m src.database.check_connection
-python -m src.database.verify_schema  # star schema and ETL objects match the spec
+python -m src.database.verify_schema  # star schema, view, ETL and load objects match the spec
 python -m src.etl.extract_stage    # stage data\raw\superstore_raw.csv (re-run = SKIPPED)
 python -m src.etl.load_warehouse --list   # read-only: batches, loads and the watermark
 # Back up the database first (see docs/environment_setup.md), then:
 python -m src.etl.load_warehouse   # load all pending successful batches (re-run = nothing to load)
+python -m src.etl.reconcile_warehouse --expect-baseline  # read-only full-history check (exit 0 = all PASS)
 pytest -m "not integration"        # unit tests; see the setup guide for integration tests
 ```
 
@@ -125,7 +132,7 @@ pytest -m "not integration"        # unit tests; see the setup guide for integra
 ├── data/raw/            superstore_raw.csv (git-ignored) + .sha256
 ├── docs/                project documentation
 ├── sql/setup/           01_create_database.sql, 02_create_schemas.sql
-├── sql/ddl/warehouse/   01–06 tables, 07 Unknown members, 08 date dimension
+├── sql/ddl/warehouse/   01–06 tables, 07 Unknown members, 08 date dimension, 09 unit-price view
 ├── sql/ddl/audit/       batch_log, rejected_rows, dq_results
 ├── sql/ddl/staging/     stg_sales_raw, typed view + parse functions, stg_sales_clean
 ├── sql/ddl/load/        load_log, load_check_results, watermark, fact_sales.batch_id FK
@@ -133,9 +140,10 @@ pytest -m "not integration"        # unit tests; see the setup guide for integra
 ├── sql/quality/         B01–B04, W01–W05, I01–I04 (read-only)
 ├── sql/load/            admission (locks, state), dimension and fact UPSERTs, watermark
 ├── sql/load_quality/    L01–L10 load checks (read-only)
+├── sql/reconcile/       H01–H09 full-history reconciliation (read-only)
 ├── src/database/        config, connection, init_db, check_connection, schema_spec, verify_schema
 ├── src/etl/             source_spec, source_file, batch_log, staging_loader, validation, extract_stage,
-│                        load_spec, load_log, warehouse_loader, load_checks, load_warehouse
+│                        load_spec, load_log, warehouse_loader, load_checks, load_warehouse, reconcile_warehouse
 ├── src/logging_config.py
 ├── tests/unit/          no database needed
 ├── tests/integration/   dedicated *_test database only

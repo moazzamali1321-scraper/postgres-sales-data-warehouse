@@ -175,6 +175,12 @@ def verify_warehouse(conn: psycopg.Connection) -> list[str]:
     actual_indexes = {name: (table, column) for name, table, column in conn.execute(_INDEXES_SQL, (schema,))}
     problems += compare_named("index", spec.SECONDARY_INDEXES, actual_indexes)
 
+    # Phase 6 (P6-02): reporting views
+    actual_views = {name: tuple(cols) for name, cols in conn.execute(_ETL_VIEWS_SQL, ([schema],))}
+    problems += compare_named("view", spec.WAREHOUSE_VIEWS, actual_views)
+    for extra in sorted(set(actual_views) - set(spec.WAREHOUSE_VIEWS)):
+        problems.append(f"unexpected view {extra}")
+
     if not problems:  # data checks only make sense once the structure is right
         problems += _verify_seed_data(conn)
     return problems
@@ -430,11 +436,12 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("%-14s rows: %d", table, count)
     logger.info(
         "Schema verification PASSED: warehouse %d tables, %d primary/unique/check constraints, "
-        "%d foreign keys, %d secondary indexes",
+        "%d foreign keys, %d secondary indexes, %d view(s)",
         len(spec.EXPECTED_TABLES),
         sum(len(c) for c in spec.TABLE_CONSTRAINTS.values()),
         len(spec.FACT_FOREIGN_KEYS),
         len(spec.SECONDARY_INDEXES),
+        len(spec.WAREHOUSE_VIEWS),
     )
     logger.info(
         "ETL objects PASSED: %d audit/staging tables, %d constraints, %d foreign keys, %d view(s), %d functions",

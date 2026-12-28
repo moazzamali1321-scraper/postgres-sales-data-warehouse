@@ -177,6 +177,16 @@ SECONDARY_INDEXES: dict[str, tuple[str, str]] = {
     "ix_fact_sales_order_id": ("fact_sales", "order_id"),
 }
 
+# Phase 6 (P6-02): reporting views in the warehouse schema: "schema.view" -> columns in order
+WAREHOUSE_VIEWS: dict[str, tuple[str, ...]] = {
+    "warehouse.v_fact_sales_measures": (
+        "sales_key", "source_row_id", "order_id", "order_date_key", "ship_date_key",
+        "customer_key", "product_key", "location_key", "ship_mode_key",
+        "quantity", "discount_rate", "gross_sales_amount", "discount_amount",
+        "sales_amount", "cost_amount", "profit_amount", "unit_price_gross", "unit_price_net",
+    ),
+}
+
 # Unknown members: table -> surrogate key column (each must have exactly one -1 row)
 UNKNOWN_MEMBER_TABLES: dict[str, str] = {
     "dim_customer": "customer_key",

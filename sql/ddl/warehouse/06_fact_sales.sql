@@ -4,7 +4,7 @@
 --
 -- Surrogate key: sales_key (bigint identity, GENERATED ALWAYS, always > 0;
 --   the fact has no Unknown member).
--- Business key: source_row_id (future UPSERT conflict target).
+-- Business key: source_row_id (UPSERT conflict target of the Phase 5 load).
 -- Degenerate dimension: order_id.
 -- Derived measures are STORED generated columns (Phase 3 decision D4/R3), so
 -- they can never disagree with the source measures:
@@ -12,7 +12,8 @@
 --   discount_amount    = gross_sales_amount - sales
 --   cost_amount        = sales - profit
 -- NULLIF guards the division; ck_fact_sales_discount_rate rejects discount >= 1.
--- batch_id is nullable with no foreign key until audit.batch_log exists (D2).
+-- batch_id is nullable; its foreign key to audit.batch_log (fk_fact_sales_batch,
+-- decision D2) is added by sql/ddl/load/04_fact_sales_batch_fk.sql in Phase 5.
 --
 -- Safe to re-run: CREATE TABLE / CREATE INDEX IF NOT EXISTS; COMMENT ON overwrites.
 -- =============================================================================
@@ -96,7 +97,7 @@ COMMENT ON COLUMN warehouse.fact_sales.profit_amount IS 'Source Profit, may be n
 COMMENT ON COLUMN warehouse.fact_sales.gross_sales_amount IS 'Generated: sales_amount / (1 - discount_rate), rounded to 4 dp.';
 COMMENT ON COLUMN warehouse.fact_sales.discount_amount IS 'Generated: gross_sales_amount - sales_amount, rounded to 4 dp.';
 COMMENT ON COLUMN warehouse.fact_sales.cost_amount IS 'Generated: sales_amount - profit_amount.';
-COMMENT ON COLUMN warehouse.fact_sales.batch_id IS 'Lineage: load batch that last wrote the row. Nullable, no FK until audit.batch_log exists.';
+COMMENT ON COLUMN warehouse.fact_sales.batch_id IS 'Lineage: the extraction batch (audit.batch_log) that last changed this fact; unchanged facts keep their earlier batch.';
 COMMENT ON COLUMN warehouse.fact_sales.created_at IS 'Audit: when the row was first loaded.';
 COMMENT ON COLUMN warehouse.fact_sales.updated_at IS 'Audit: when the row was last changed (maintained by ETL SQL).';
 

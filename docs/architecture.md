@@ -1,6 +1,6 @@
 # Warehouse Architecture
 
-**Phase:** 1 – Design, updated through Phase 5. Components marked as implemented exist: environment, database setup, star schema, extraction and staging are verified in the cloud and locally; the warehouse load (Phase 5) is verified in the cloud, and its local verification is pending. Everything else, such as batch splitting, archiving and analytics, is **planned**.
+**Phase:** 1 – Design, updated through Phase 6. Components marked as implemented exist: environment, database setup, star schema, extraction, staging and the warehouse load (Phase 5) are verified in the cloud and locally (as you reported; the main database was loaded on 2026-12-27). The Phase 6 unit-price view and full-history reconciliation are verified in the cloud; their local verification is pending. Everything else, such as batch splitting, archiving and analytics, is **planned**.
 
 ---
 
@@ -154,7 +154,7 @@ Full details: [etl_strategy.md](etl_strategy.md).
 
 Both environments run the **same code**. Differences are isolated in configuration (`.env`): host, port, database name, user and password. Paths are built with `pathlib` so they work on both Windows and Linux. Setup steps: [environment_setup.md](environment_setup.md).
 
-### 4.1 Database layout (Phase 2 schemas, Phase 3 star schema, Phase 4 staging and audit, Phase 5 load tables)
+### 4.1 Database layout (Phase 2 schemas, Phase 3 star schema, Phase 4 staging and audit, Phase 5 load tables, Phase 6 view)
 
 | Object | Name | Purpose | Created in |
 |---|---|---|---|
@@ -167,9 +167,10 @@ Both environments run the **same code**. Differences are isolated in configurati
 | Tables | `staging.stg_sales_raw`, `staging.stg_sales_clean`, `audit.batch_log`, `audit.rejected_rows`, `audit.dq_results` | Extraction and staging ([data_model.md](data_model.md) §8) | Phase 4 |
 | View, functions | `staging.v_stg_sales_raw_fields`; `staging.try_parse_int`, `try_parse_decimal4`, `try_parse_mdy_date` | Typed, trimmed access to raw records | Phase 4 |
 | Tables | `audit.load_log`, `audit.load_check_results`, `audit.watermark`; FK `fact_sales.batch_id` → `audit.batch_log` | Warehouse load ([data_model.md](data_model.md) §8.7) | Phase 5 |
+| View | `warehouse.v_fact_sales_measures` (fact measures plus `unit_price_gross`, `unit_price_net`; nothing stored) | Reporting ([data_model.md](data_model.md) §4.1) | Phase 6 |
 | Test database | `sales_warehouse_test` | Integration tests only (name must end with `_test`) | Phase 2 |
 
-Source data reaches staging through `extract_stage` (Phase 4) and the star schema through `load_warehouse` (Phase 5). The first production load into the main database is a separate, manual step ([environment_setup.md](environment_setup.md)).
+Source data reaches staging through `extract_stage` (Phase 4) and the star schema through `load_warehouse` (Phase 5); the main database was loaded on 2026-12-27 (9,994 facts). `reconcile_warehouse` (Phase 6) checks the whole warehouse against all loaded batches without writing anything ([etl_strategy.md](etl_strategy.md) §9.3).
 
 ### 4.2 Database access components
 
@@ -186,6 +187,8 @@ flowchart LR
     SQL["sql/setup/*.sql<br/>sql/ddl/warehouse/*.sql<br/>sql/ddl/audit|staging|load/*.sql"] --> INIT
     TQ["sql/transform/*.sql<br/>sql/quality/*.sql"] --> EXT
     LQ["sql/load/*.sql<br/>sql/load_quality/*.sql"] --> LOAD
+    CON --> REC["etl/reconcile_warehouse.py<br/>read-only full-history<br/>checks H01-H09"]
+    RQ["sql/reconcile/*.sql"] --> REC
     SPEC["schema_spec.py<br/>expected structure"] --> VER
 ```
 
@@ -197,7 +200,7 @@ flowchart LR
 
 ## 5. Planned Project Structure
 
-> ✅ = exists now (after Phase 5). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
+> ✅ = exists now (after Phase 6). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
 
 ```text
 D:\postgres-sales-data-warehouse\
@@ -215,20 +218,22 @@ D:\postgres-sales-data-warehouse\
 │   └── processed\               # optional exports
 ├── sql\
 │   ├── setup\                   ✅ 01_create_database.sql, 02_create_schemas.sql
-│   ├── ddl\warehouse\           ✅ 01–06 tables/constraints/indexes, 07 Unknown members, 08 dim_date
+│   ├── ddl\warehouse\           ✅ 01–06 tables/constraints/indexes, 07 Unknown members, 08 dim_date, 09 unit-price view
 │   ├── ddl\audit\               ✅ batch_log, rejected_rows, dq_results
 │   ├── ddl\staging\             ✅ stg_sales_raw, typed view + parse functions, stg_sales_clean
 │   ├── ddl\load\                ✅ load_log, load_check_results, watermark, fact_sales.batch_id FK
 │   ├── transform\               ✅ R01–R13 rejections, clean load (insert-only)
 │   ├── load\                    ✅ admission (locks, state), dimension and fact UPSERTs, watermark
 │   ├── load_quality\            ✅ L01–L10 load checks (read-only)
+│   ├── reconcile\               ✅ H01–H09 full-history reconciliation (read-only, Phase 6)
 │   ├── quality\                 ✅ B01–B04, W01–W05, I01–I04 (read-only)
 │   └── analytics\               # BR-01 … BR-15 queries
 ├── src\                         ✅ Python package
 │   ├── logging_config.py        ✅ shared logging setup
 │   ├── database\                ✅ config, connection, init_db, check_connection, schema_spec, verify_schema
 │   └── etl\                     ✅ source_spec, source_file, batch_log, staging_loader, validation, extract_stage;
-│                                   load_spec, load_log, warehouse_loader, load_checks, load_warehouse (Phase 5)
+│                                   load_spec, load_log, warehouse_loader, load_checks, load_warehouse (Phase 5);
+│                                   reconcile_warehouse (Phase 6)
 ├── tests\                       ✅ unit\ (no DB) and integration\ (dedicated *_test DB only)
 ├── config\                      # non-secret config files, if ever needed
 ├── scripts\                     # one-off utilities (e.g. batch file splitter)

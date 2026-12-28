@@ -75,8 +75,10 @@ This is the setup actually in use on your PC, reported on 2026-12-24 after runni
 | Phase 4: same command again (identical file) | ✅ `SKIPPED` |
 | Phase 4 audit fixes: `init_db --test` + `verify_schema --test` | ✅ PASSED (reported 2026-12-26; the main database was not re-initialised after the fixes) |
 | Phase 4: full `pytest` suite | ✅ **389 passed** in 670.43 s (0:11:10) on `sales_warehouse_test`, Python 3.13.5, after the audit fixes (cloud: 373/373 twice before the fixes, 389/389 after them) |
-| Phase 5: `init_db --test`, `verify_schema --test`, full `pytest` suite | ⏳ **Pending** (cloud: 602/602 twice) |
-| Phase 5: first production load (main `sales_warehouse`) | ⏳ **Not run.** Take a backup first (§6.2) |
+| Phase 5: local verification | ✅ **Verified** (confirmed by you on 2026-12-28; no local test count was provided, so none is recorded; cloud: 602/602 twice) |
+| Phase 5: backup before the first production load | ✅ `backups\sales_warehouse_pre_phase5_20261227_104004.dump` (1,384,532 bytes) on the D drive |
+| Phase 5: first production load (main `sales_warehouse`, from `logs\load_warehouse.log`) | ✅ 2026-12-27: `--list` showed batch 1 `SUCCESS` (9,994 valid) not loaded; `load_warehouse` loaded batch 1 as load 1: **9,994 facts inserted**, L01–L10 all `PASS`; watermark batch 1, last order date 2017-12-30; a re-run reported *Nothing to load* |
+| Phase 6: `init_db`, `verify_schema`, `reconcile_warehouse`, full `pytest` suite | ⏳ **Pending** (cloud: see §8) |
 
 **Daily use with this setup:**
 
@@ -89,6 +91,7 @@ python -m src.database.verify_schema     # expect: Schema verification PASSED + 
 python -m src.etl.extract_stage          # Phase 4: stage the raw CSV (an identical re-run is SKIPPED)
 python -m src.etl.load_warehouse --list  # Phase 5: read-only status of batches, loads and the watermark
 python -m src.etl.load_warehouse         # Phase 5: load pending SUCCESS batches (back up first, §6.2)
+python -m src.etl.reconcile_warehouse    # Phase 6: read-only full-history reconciliation (§6.3)
 # ... work ...
 docker stop sales-warehouse-db           # optional, frees RAM
 ```
@@ -329,7 +332,7 @@ Both methods are **safe to run repeatedly**. They create only what is missing an
 python -m src.database.init_db
 ```
 
-This creates the `sales_warehouse` database (UTF-8) if it is missing, runs `sql/setup/02_create_schemas.sql`, then (since Phase 3) every `sql/ddl/warehouse/NN_*.sql` script in order (star schema tables, Unknown members, date dimension), then (since Phase 4) the six audit and staging scripts in this fixed order: `audit/01_batch_log`, `staging/01_stg_sales_raw`, `staging/02_v_stg_sales_raw_fields`, `staging/03_stg_sales_clean`, `audit/02_rejected_rows`, `audit/03_dq_results`, and then (since Phase 5) the four load scripts: `load/01_load_log`, `load/02_load_check_results`, `load/03_watermark`, `load/04_fact_sales_batch_fk`. Upgrading an existing database only adds the new objects; existing tables and data are not changed. The foreign key on `fact_sales.batch_id` is added `NOT VALID` and then validated, which fails only if a fact references a batch that does not exist (none can, as nothing has loaded facts before Phase 5).
+This creates the `sales_warehouse` database (UTF-8) if it is missing, runs `sql/setup/02_create_schemas.sql`, then (since Phase 3) every `sql/ddl/warehouse/NN_*.sql` script in order (star schema tables, Unknown members, date dimension and, since Phase 6, the view `warehouse.v_fact_sales_measures`), then (since Phase 4) the six audit and staging scripts in this fixed order: `audit/01_batch_log`, `staging/01_stg_sales_raw`, `staging/02_v_stg_sales_raw_fields`, `staging/03_stg_sales_clean`, `audit/02_rejected_rows`, `audit/03_dq_results`, and then (since Phase 5) the four load scripts: `load/01_load_log`, `load/02_load_check_results`, `load/03_watermark`, `load/04_fact_sales_batch_fk`. Upgrading an existing database only adds the new objects; existing tables and data are not changed. The foreign key on `fact_sales.batch_id` is added `NOT VALID` and then validated, which fails only if a fact references a batch that does not exist (none can, as nothing has loaded facts before Phase 5).
 
 | Option | Effect |
 |---|---|
@@ -453,6 +456,28 @@ Get-Item D:\postgres-sales-data-warehouse\backups\$name                         
 
 The dump file stays on the D drive (`backups\`, git-ignored). Restoring it would replace the database contents, so treat a restore as a separate, deliberate decision.
 
+#### 6.3 Full-history reconciliation (Phase 6)
+
+Read-only: it writes nothing, takes no lock that a load or extraction uses, and can run at any time, also while a load is running (it then sees the state before that load commits).
+
+```powershell
+python -m src.etl.reconcile_warehouse                    # main database: all checks H01-H08
+python -m src.etl.reconcile_warehouse --expect-baseline  # also H09: totals = business_requirements.md section 4
+python -m src.etl.reconcile_warehouse --test             # same, against sales_warehouse_test
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | All checks passed |
+| 1 | Configuration error |
+| 2 | Could not connect |
+| 3 | A check failed (missing or extra facts, wrong values, wrong lineage, a stale fact, a broken reference, a broken identity or, with `--expect-baseline`, a baseline difference); see the details in the log |
+| 4 | Unexpected error, for example the load tables are missing (run `init_db` first) |
+
+**Expected result on your main database** (it holds exactly the full raw file): with `--expect-baseline`, H01–H09 all `PASS`; H08 shows 9,994 facts, 5,009 orders, sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, gross 2,863,935.04, discount 566,734.1797, cost 2,010,803.8386, average order value 458.61. On the test database use it without `--expect-baseline`. Log file: `logs\reconcile_warehouse.log`. Checks: [etl_strategy.md](etl_strategy.md) §9.3.
+
+Phase 6 also adds the view `warehouse.v_fact_sales_measures` (unit prices, nothing stored). `python -m src.database.init_db` creates it; existing tables and data are not changed.
+
 **Known limitation:** `CREATE TABLE IF NOT EXISTS` does not change an existing table whose definition differs. `verify_schema` (§7.1) detects such drift. Future structural changes will ship as new numbered `ALTER` scripts.
 
 ### 7. Connectivity Check
@@ -473,7 +498,7 @@ It loads `.env`, connects, runs `SELECT version();` and `SELECT current_database
 
 `echo $LASTEXITCODE` shows the code after the command finishes.
 
-#### 7.1 Schema verification (Phase 3, extended in Phases 4 and 5)
+#### 7.1 Schema verification (Phase 3, extended in Phases 4, 5 and 6)
 
 ```powershell
 python -m src.database.verify_schema          # main database
@@ -483,6 +508,7 @@ python -m src.database.verify_schema --test   # test database
 Read-only. It compares the live `warehouse` schema with `src/database/schema_spec.py`:
 - all 6 tables, and every column's type, nullability, identity, generated and default setting;
 - the 37 primary/unique/check constraints, 6 foreign keys and 7 secondary indexes;
+- (Phase 6) the view `warehouse.v_fact_sales_measures` and its columns (the warehouse line then ends with `1 view(s)`);
 - exactly one Unknown member per non-date dimension;
 - 1,826 contiguous `dim_date` rows;
 - (Phase 4) the 5 audit/staging tables with 33 constraints, 4 foreign keys and their indexes, the view `staging.v_stg_sales_raw_fields` and the 3 parse functions (`ETL objects PASSED`);
@@ -522,13 +548,13 @@ pytest -v
 - Temporary test files go to `.pytest_tmp\` inside the project (git-ignored), not to the C drive.
 - The full extraction tests need `data\raw\superstore_raw.csv`; without it those tests are skipped.
 
-**Expected counts (Phase 5; cloud verification on 2026-12-27, not yet confirmed on your PC):**
+**Expected counts (Phase 6; cloud verification on 2026-12-28, not yet confirmed on your PC):**
 
 | Command | Expected result |
 |---|---|
-| `pytest -m "not integration"` | 435 passed, 167 deselected |
-| `pytest -v` without `TEST_DB_NAME` | 436 passed, 166 skipped (one integration-folder test needs no database) |
-| `pytest -v` with `TEST_DB_NAME=sales_warehouse_test` | **602 passed** (about 2.5–3 minutes in the cloud; Phase 4's 389 tests took 11 min 10 s on your PC, so expect longer) |
+| `pytest -m "not integration"` | 498 passed, 186 deselected |
+| `pytest -v` without `TEST_DB_NAME` | 499 passed, 185 skipped (one integration-folder test needs no database) |
+| `pytest -v` with `TEST_DB_NAME=sales_warehouse_test` | **684 passed** (about 4 minutes in the cloud; expect longer on your PC) |
 
 ### 9. Troubleshooting
 
@@ -557,6 +583,10 @@ pytest -v
 | `load_warehouse` exits 3 with `is not next` | `--batch-id` named a batch that is not the lowest pending one | Load the earlier batch first, or run without `--batch-id` |
 | `load_warehouse` exits 3 with `Blocking load check(s) failed: L0x …` | The batch failed a load check; nothing was committed | Inspect `audit.load_check_results` for that load (`details` has examples), fix the cause, re-run |
 | `load_warehouse` exits 1 with `ETL_LOOKBACK_DAYS …` | Not a whole number from 0 to 3650 | Fix `.env` |
+| `reconcile_warehouse` exits 3 | A reconciliation check failed | Read the `FAIL` line in `logs\reconcile_warehouse.log` (counts and example Row IDs); nothing was changed |
+| `reconcile_warehouse --expect-baseline` fails only H09 on the test database | The test database does not hold the full raw file | Expected: use `--expect-baseline` only on a warehouse that holds exactly the full file |
+| `reconcile_warehouse` exits 4 with `UndefinedTable` | Phase 5 DDL not applied | `python -m src.database.init_db` (or `--test`) |
+| `verify_schema` reports `missing view warehouse.v_fact_sales_measures` | Phase 6 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
 | `verify_schema` reports `missing table audit.load_log` / `watermark` | Phase 5 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
 | `extract_stage` exits 4 with `UndefinedTable … audit.batch_log` | Phase 4 DDL not applied to this database | `python -m src.database.init_db` (or `--test`), then `verify_schema` |
 | `verify_schema` reports a type or constraint `MISMATCH` on an existing table | Table was created earlier with a different definition (`IF NOT EXISTS` doesn't alter it) | Report the output; a numbered `ALTER` script is the fix, never a manual drop |
