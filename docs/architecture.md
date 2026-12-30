@@ -1,6 +1,6 @@
 # Warehouse Architecture
 
-**Phase:** 1 – Design, updated through Phase 7. Components marked as implemented exist: environment, database setup, star schema, extraction, staging, the warehouse load (Phase 5) and the Phase 6 unit-price view and full-history reconciliation (commit `3d73ed6`) are verified in the cloud and locally (as you reported; the main database was loaded on 2026-12-27). The Phase 7 incremental-load audit view and audit-timestamp correction are verified in the cloud and locally (as you reported on 2026-12-28); Phase 7 is not committed yet. Everything else, such as batch splitting, archiving and analytics, is **planned**.
+**Phase:** 1 – Design, updated through Phase 7. Components marked as implemented exist: environment, database setup, star schema, extraction, staging, the warehouse load (Phase 5) and the Phase 6 unit-price view and full-history reconciliation (commit `3d73ed6`) are verified in the cloud and locally (as you reported; the main database was loaded on 2026-12-27). The Phase 7 incremental-load audit view and audit-timestamp correction are verified in the cloud and locally (as reported on 2026-12-28), committed in 752b538. Phases 8 and 9 are also committed in 6d5d279. The Phase 10 analytics layer (Layer 5) is implemented and verified in the cloud; local verification is in progress. The Phase 10 analytics layer (Layer 5) is implemented and verified in the cloud; local verification is pending. Everything else, such as batch splitting and archiving, is **planned**.
 
 ---
 
@@ -30,7 +30,7 @@ flowchart LR
     end
 
     subgraph ANL["5. Analytics"]
-        Q["sql/analytics/<br/>BR-01 … BR-15 queries"]
+        Q["sql/analytics/<br/>23 reports, BR-01 … BR-15"]
     end
 
     CTL[("audit schema<br/>batch_log · dq_results<br/>load_log · watermark")]
@@ -98,9 +98,11 @@ flowchart LR
 
 | Item | Detail |
 |---|---|
-| Contents | Version-controlled SQL in `sql/analytics/`, one file per business question (BR-01 … BR-15) |
+| Contents | ✅ Phase 10: 23 version-controlled, read-only SQL reports in `sql/analytics/<area>/` (kpi, sales, profitability, customers, products, regional, shipping) covering BR-01 … BR-15; registry and CSV runner in `src/analytics/` ([analytics.md](analytics.md)) |
 | Responsibility | Answer the business questions directly from the star schema |
-| Consumers | Analysts, pytest business-calculation tests, and any BI tool that connects to PostgreSQL |
+| Consumers | Analysts (`python -m src.analytics.run_report`), pytest business-calculation tests, and any BI tool that connects to PostgreSQL |
+| Access | One `REPEATABLE READ READ ONLY` transaction per report, always rolled back; parameters bound, never formatted into SQL |
+| Objects | None added: no table, view, index or materialized view (cloud PostgreSQL 16 evidence: every report under 70 ms on 9,994 facts) |
 
 ### Control plane – `audit` schema
 
@@ -207,7 +209,7 @@ flowchart LR
 
 ## 5. Planned Project Structure
 
-> ✅ = exists now (after Phase 8). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
+> ✅ = exists now (after Phase 10). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
 
 ```text
 D:\postgres-sales-data-warehouse\
@@ -235,17 +237,18 @@ D:\postgres-sales-data-warehouse\
 │   ├── load_quality\            ✅ L01–L10 load checks (read-only)
 │   ├── reconcile\               ✅ H01–H14 full-history reconciliation (read-only; Phase 6, H10–H14 Phase 8)
 │   ├── quality\                 ✅ B01–B04, W01–W05, I01–I04 (read-only)
-│   └── analytics\               # BR-01 … BR-15 queries
+│   └── analytics\               ✅ 23 read-only reports in kpi\, sales\, profitability\, customers\, products\, regional\, shipping\ (Phase 10)
 ├── src\                         ✅ Python package
 │   ├── logging_config.py        ✅ shared logging setup
 │   ├── database\                ✅ config, connection, init_db, check_connection, schema_spec, verify_schema
-│   └── etl\                     ✅ source_spec, source_file, batch_log, staging_loader, validation, extract_stage;
+│   ├── etl\                     ✅ source_spec, source_file, batch_log, staging_loader, validation, extract_stage;
 │                                   load_spec, load_log, warehouse_loader, load_checks, load_warehouse (Phase 5);
 │                                   reconcile_warehouse (Phase 6); quality_runs, accept_quality_baseline (Phase 8)
+│   └── analytics\               ✅ reports (registry, validation, read-only run, CSV), run_report CLI (Phase 10)
 ├── tests\                       ✅ unit\ (no DB) and integration\ (dedicated *_test DB only)
 ├── config\                      # non-secret config files, if ever needed
 ├── scripts\                     # one-off utilities (e.g. batch file splitter)
-├── logs\                        ✅ rotating log files: extract_stage.log, load_warehouse.log, reconcile_warehouse.log, accept_quality_baseline.log (git-ignored)
+├── logs\                        ✅ rotating log files: extract_stage.log, load_warehouse.log, reconcile_warehouse.log, accept_quality_baseline.log, run_report.log (git-ignored)
 └── .venv\                       # created on each machine; never copied (git-ignored)
 ```
 
@@ -277,3 +280,9 @@ Phase 9 kept every layer, table, check and lock of Phases 1–8 and changed only
 | Reconciliation (`reconcile_warehouse`) | `SET LOCAL jit = off` inside the read-only snapshot; H10, H12, H13 rewritten to exact hashed or keyed comparisons | Full reconciliation at 12 batches 10.3 s → 4.9 s |
 
 Statistics are refreshed with `SKIP_LOCKED`, so a refresh never waits for another session: a table that is locked by a concurrent batch or by autovacuum is skipped, which can only make that batch's plans slower, never its results different. JIT is disabled only for the reconciliation transaction; no server setting is changed. Details, benchmarks and limitations: [etl_strategy.md §14](etl_strategy.md#14-performance-phase-9).
+
+---
+
+## 8. Analytics (Phase 10)
+
+The analytics layer reads only the star schema (`warehouse.fact_sales` and its five dimensions), through 23 SELECT-only files in `sql/analytics/`. Each file declares its report name, requirements, grain, parameters and filter mode in a machine-checked header. `src/analytics/reports.py` is the only entry point: it looks a report up in its registry, validates `date_from`, `date_to` and `top_n`, binds them as parameters, runs the file in a `REPEATABLE READ READ ONLY` transaction that is rolled back, and exports CSV with the standard library. Nothing in Phases 1–9 changed: no measure, check, lock, table or fingerprint. Definitions, the report catalogue, tests and cloud benchmarks: [analytics.md](analytics.md).

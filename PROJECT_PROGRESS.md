@@ -17,15 +17,90 @@
 | 5 | Warehouse Loading | ✅ **Completed: cloud verified and locally verified** — commit `a6daf45` | ✅ **602/602** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real-file load with exact totals (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (confirmed by you on 2026-12-28; no local test count was provided, so none is recorded). Production load on the main database 2026-12-27: 9,994 facts, L01–L10 all `PASS` (from `logs\load_warehouse.log`) |
 | 6 | Data Transformation & Warehouse Loading | ✅ **Completed: cloud verified and locally verified** — commit `3d73ed6` | ✅ **684/684** pytest passed (×2 runs) + view DDL ×2, `verify_schema` PASSED, real-file reconciliation with exact baseline (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (confirmed by you on 2026-12-28: full test suite passed, production `verify_schema` passed, H01–H09 passed with all baseline figures matching, working tree clean after commit; no local test count was provided, so none is recorded). Log: `logs\reconcile_warehouse.log` 2026-12-28 09:47 |
 | 7 | Incremental Data Loading | ✅ **Implemented, cloud verified and locally verified** (2026-12-28); committed — `752b538` | ✅ **714/714** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real file in 14 incremental batches with exact baseline (PostgreSQL 16.16) | ✅ **Verified on Windows 11**: 713 full-suite tests passed plus the new regression test run separately (1 passed); the 714-test suite was not run locally in one go. Test and main database `init_db` and `verify_schema` PASSED; H01–H09 PASS with every baseline figure matching (details in the Phase 7 section) |
-| 8 | Data Quality & Validation | 🟡 **Implemented, cloud verified and locally verified** (2026-12-30); not committed | ✅ **913/913** pytest passed (×2 runs) + `init_db`/`verify_schema` on the test, a fresh and an upgraded database, real-file history H01–H14 PASS with `--expect-baseline` (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (your reports): Steps 1–6 as recorded below; after Steps 7–12, **913 passed** and production reconciliation 14 checks passed |
-| 9 | Performance Optimization | 🟡 **Implemented, cloud verified and locally verified** (2026-12-30); not committed; production H14 baseline acceptance pending | ✅ **932/932** pytest passed (×2 runs) + `init_db`/`verify_schema` on the test, a fresh and an upgraded database; before/after content identical; benchmarks (PostgreSQL 16.16, cloud only) | ✅ **Verified on Windows 11** (PostgreSQL 17, your report): test `init_db`/`verify_schema` PASSED, 932 passed ×2, ruff passed, `git diff --check` clean, main `init_db`/`verify_schema` PASSED, production reconciliation 14/14 PASS (H14 `no_trusted_baseline`) |
-| 10+ | Defined by future phase prompts | ⏸️ Not started | – | – |
+| 8 | Data Quality & Validation | ✅ **Implemented, cloud verified and locally verified** (2026-12-30); committed — `6d5d279` (with Phase 9) | ✅ **913/913** pytest passed (×2 runs) + `init_db`/`verify_schema` on the test, a fresh and an upgraded database, real-file history H01–H14 PASS with `--expect-baseline` (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (your reports): Steps 1–6 as recorded below; after Steps 7–12, **913 passed** and production reconciliation 14 checks passed |
+| 9 | Performance Optimization | ✅ **Implemented, cloud verified and locally verified** (2026-12-30); committed — `6d5d279`; production H14 baseline acceptance pending | ✅ **932/932** pytest passed (×2 runs) + `init_db`/`verify_schema` on the test, a fresh and an upgraded database; before/after content identical; benchmarks (PostgreSQL 16.16, cloud only) | ✅ **Verified on Windows 11** (PostgreSQL 17, your report): test `init_db`/`verify_schema` PASSED, 932 passed ×2, ruff passed, `git diff --check` clean, main `init_db`/`verify_schema` PASSED, production reconciliation 14/14 PASS (H14 `no_trusted_baseline`) |
+| 10 | Reporting & Analytical SQL | 🟡 **Implemented and cloud verified** (2026-12-30); local verification pending; not committed | ✅ **1,176/1,176** pytest passed (×2 runs): 23 reports checked against the exact baseline, published Superstore figures and an independent pandas/Decimal oracle; 22/22 mutants caught; benchmarks (PostgreSQL 16.16, cloud only) | ⏳ Pending (your run) |
+| 11+ | Defined by future phase prompts | ⏸️ Not started | – | – |
 
 > **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" = run by you on the Windows 11 PC and reported back. Claude cannot execute commands on that machine, so local results are recorded **as you reported them**.
 
 ---
 
-## Phase 9 – Performance Optimization 🟡 implemented, cloud verified and locally verified (2026-12-30); not committed; production H14 baseline acceptance pending
+## Phase 10 – Reporting & Analytical SQL 🟡 implemented and cloud verified (2026-12-30); local verification pending; not committed
+
+**Objective:** a read-only analytical SQL layer over the existing star schema that answers BR-01 … BR-15 with the warehouse's own measures. Implemented in one round from the approved Phase 10 audit and design, on top of commit `6d5d279` (branch `master`). No table, view, index, materialized view, dependency or server setting was added; no Phase 1–9 file was changed except documentation; H01–H14 and the H14 fingerprint are untouched; no production data was changed; nothing has been committed or pushed.
+
+### Deliverables
+
+| Item | Files |
+|---|---|
+| 23 SELECT-only reports with machine-checked headers (report, title, requirements, grain, parameters, filter) | `sql/analytics/kpi/01_kpi_scorecard.sql`; `sql/analytics/sales/01_monthly_trend.sql`, `02_yearly_trend.sql`, `03_period_ranking.sql`; `sql/analytics/profitability/01_profit_summary.sql`, `02_discount_impact.sql`, `03_loss_making_products.sql`, `04_profit_contributors.sql`; `sql/analytics/customers/01_customer_summary.sql`, `02_customer_ranking.sql`, `03_segment_performance.sql`, `04_purchase_frequency.sql`, `05_rfm_segmentation.sql`, `06_cohort_retention.sql`; `sql/analytics/products/01_product_ranking.sql`, `02_category_performance.sql`, `03_discount_vs_profit.sql`; `sql/analytics/regional/01_region_performance.sql`, `02_state_city_performance.sql`, `03_region_category.sql`; `sql/analytics/shipping/01_ship_mode_performance.sql`, `02_shipping_duration.sql`, `03_shipping_trend.sql` |
+| Runner: registry, parameter validation (`date_from`, `date_to`, `top_n`), bound parameters, `REPEATABLE READ READ ONLY` transaction, CSV export (standard library), CLI | `src/analytics/__init__.py`, `src/analytics/reports.py`, `src/analytics/run_report.py` |
+| Tests: 140 unit, 48 real-file integration, 10 synthetic integration | `tests/unit/test_analytics_reports.py`, `tests/integration/test_reports_real_file.py`, `tests/integration/test_reports_synthetic.py`, `tests/integration/analytics_oracle.py` (independent pandas/Decimal reference) |
+| Documentation | new [docs/analytics.md](docs/analytics.md) (report catalogue, KPI catalogue, RFM and cohort rules, tests, cloud benchmarks, limitations); `docs/business_requirements.md` §2.1 (BR → report traceability, tested against the registry); `docs/architecture.md` (Layer 5, §8); `README.md`; this file |
+
+### Correctness rules implemented
+
+- **Measures:**
+  - revenue = `SUM(sales_amount)` (net of discount), gross = `SUM(gross_sales_amount)`;
+  - weighted discount = `SUM(discount_amount) / SUM(gross_sales_amount)`, margin = `SUM(profit_amount) / SUM(sales_amount)`;
+  - AOV = revenue / distinct orders;
+  - cost is derived; never averages of line ratios.
+- **Grain and identity:**
+  - no order double counting across categories (category order counts add up to 7,050 against 5,009 orders, and this is tested);
+  - product = `product_key`; city = (state, city);
+  - shipping duration at order grain, in calendar days, with no SLA claim.
+- **Rankings and scoring:**
+  - `RANK` / `DENSE_RANK` on business metrics keep genuine ties; surrogate keys only order tied rows;
+  - RFM: `PERCENT_RANK` with documented directions (fewer days, more orders and more revenue score higher), equal values give equal scores 1–5, reference date 2017-12-31 on the baseline file;
+  - cohort retention uses the original cohort size as the denominator.
+
+### Cloud verification (Claude, PostgreSQL 16.16, Python 3.13.18)
+
+- **Full suite:** 1,176 tests: the 932 earlier tests (none removed), 198 new analytics tests, and 46 new parametrized cases of two existing SQL safety rules that now also scan the 23 report files.
+  - **Intermittent failure found and isolated.** With the first module names, 3 of 11 full runs had 1 failure (1,175 passed), always the same Phase 9 test: `test_extraction_refreshes_statistics_inside_its_transaction_before_the_checks`. Its planner-estimate assertion saw 4 rows instead of at least 60.
+  - Over the same period the untouched Phase 9 code (`6d5d279`) passed 3 of 3 runs on the same database.
+  - Cause: the Phase 10 integration modules ran before that test (alphabetical order) and changed the staging data it samples. Staging rows stay until the end of the pytest session, so the real file's extra 10,000 rows, or autovacuum on the tables they touched, changes what the in-transaction `ANALYZE (SKIP_LOCKED)` sees. Results are never affected; only that estimate is.
+  - Fix, without changing any Phase 1–9 file:
+    - the modules are named `test_reports_*`, so they run after every Phase 9 test;
+    - the real-file module removes its own staging and audit rows at module end (`cleanup_batches`) and vacuums the touched tables (test database only).
+  - Afterwards: 1,176 passed in 3 of 3 consecutive full runs on the final code.
+  - Two points for you:
+    - that Phase 9 test stays sensitive to how much data the test database holds; hardening it would be a separate change;
+    - the cloud test database also holds 30,207 leftover staging rows from earlier phases (2026-12-25 to 12-29), which were left untouched.
+- **Static checks:** ruff passed (`E,F,W,I,B,UP`, line length 120); `git diff --check` clean.
+- **Real file:** the scorecard reproduces the baseline exactly (9,994 lines; 5,009 orders; revenue 2,297,200.8603; profit 286,397.0217; 37,873 units; AOV 458.61; gross 2,863,935.0400; discount 566,734.1797; cost 2,010,803.8386).
+- **Oracle:** every report matches the independent pandas/Decimal oracle.
+- **Mutation checks:** 22 of 22 mutants caught (19 SQL, 3 runner); one mutant first written as an equivalent change was replaced by a real one, and two survivors led to two added synthetic cases (tied customers, a zero-activity cohort year).
+- **Benchmarks (cloud only):** all 23 reports in sequence 0.62 s; per report 17–61 ms end to end including the connection; JIT never triggered; Python peak traced memory at most 914 KiB. No index or materialized view is justified. Full table: [docs/analytics.md](docs/analytics.md) §7.
+
+### Limitations
+
+See [docs/analytics.md](docs/analytics.md) §8:
+- **Data:** fictional data and derived cost; Type 1 dimensions restate history.
+- **Customer analysis:** RFM and cohorts are relative to the analysed period; RFM segment rules are illustrative.
+- **Shipping:** calendar days, no SLA.
+- **Filtering:** period reports return whole periods.
+- **Tests:** the real-file tests need an empty test warehouse.
+
+### Local steps (for you; not run by Claude)
+
+```powershell
+python -m pytest                                                         # 1,176 expected
+python -m ruff check --select E,F,W,I,B,UP --line-length 120 .
+git diff --check
+python -m src.analytics.run_report --list
+python -m src.analytics.run_report kpi/01_kpi_scorecard                 # main database, read-only: the baseline figures
+python -m src.analytics.run_report sales/01_monthly_trend --csv reports\monthly_trend.csv
+```
+
+### Local Windows verification (you)
+
+- Pending.
+
+---
+
+## Phase 9 – Performance Optimization ✅ implemented, cloud verified and locally verified (2026-12-30) — commit `6d5d279`; production H14 baseline acceptance pending
 
 **Objective:** remove the bottlenecks found by the Phase 9 audit (Step 1, read-only) without changing any result, quality rule, fingerprint or concurrency guarantee. All approved optimization steps (1, 2, 3 and 4A–4D) were implemented and completed in one round on top of the Phase 8 working tree (branch `master`, base commit `752b538`). No production data was changed, no server setting was changed, no index or dependency was added, and nothing has been committed or pushed.
 
@@ -87,7 +162,7 @@ Reported by you on 2026-12-30 (Windows 11, PostgreSQL 17). No performance benchm
 
 ---
 
-## Phase 8 – Data Quality & Validation 🟡 implemented, cloud verified and locally verified (2026-12-30); not committed
+## Phase 8 – Data Quality & Validation ✅ implemented, cloud verified and locally verified (2026-12-30) — commit `6d5d279`
 
 **Objective:** close the data-quality gaps of the Phase 1–7 checks (audit G1–G8) with new reconciliation checks, a recorded quality history and an explicit, audited way to trust detected changes, without changing the loader or any Phase 1–7 behaviour. Implemented one approved step at a time (Steps 1–6, each reviewed and locally verified by you), then Steps 7–12 together. No production data was changed, no baseline was accepted on any production database, and nothing has been committed or pushed.
 
@@ -873,3 +948,6 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | 2026-12-30 | 9 | Phase 9 Step 1: read-only performance audit (no project change) |
 | 2026-12-30 | 9 | Phase 9 implemented in one round: statistics refresh in extraction and load, inlinable parse functions, reconciliation JIT off and H10/H12/H13 rewrites, 19 new tests (932 total), docs. Cloud-verified (932/932 ×2); before/after content identical; local pending; not committed |
 | 2026-12-30 | 9 | **Phase 9 locally verified** (your report, Windows 11, PostgreSQL 17): test and main `init_db`/`verify_schema` PASSED; 932 passed ×2; ruff passed; `git diff --check` clean; production reconciliation `--expect-baseline` 14/14 PASS, H14 `no_trusted_baseline`. No local benchmark; production H14 baseline acceptance pending. Not committed |
+| 2026-12-30 | 8, 9 | Phases 8 and 9 committed (your report): commit `6d5d279` on `master` |
+| 2026-12-30 | 10 | Phase 10 audit and design (read-only, no project change); approved |
+| 2026-12-30 | 10 | Phase 10 implemented in one round: 23 read-only analytical reports, runner and CSV export, 198 new tests (1,176 total), docs/analytics.md and doc updates. Cloud-verified (1,176/1,176 ×2); local pending; not committed |

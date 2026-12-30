@@ -2,7 +2,7 @@
 
 **Project:** PostgreSQL Sales Data Warehouse
 **Phase:** 1 – Project Understanding & Requirements
-**Status:** Approved; implemented in Phases 3–5. Measure mapping (§3.1), unit-price view and full-history reconciliation (§4) added in Phase 6
+**Status:** Approved; implemented in Phases 3–5. Measure mapping (§3.1), unit-price view and full-history reconciliation (§4) added in Phase 6. Analytical reports for every question (§2.1) added in Phase 10
 
 ---
 
@@ -81,6 +81,28 @@ Every measure is calculated from `warehouse.fact_sales`. The "Data needed" colum
 | BR-13 | Sales and profit by customer segment | `dim_customer.segment` |
 | BR-14 | Shipping lead time (days from order to ship) by ship mode and region | `order_date_key`, `ship_date_key`, `dim_ship_mode` |
 | BR-15 | Ship-mode mix and its effect on margin | `dim_ship_mode.ship_mode_name`, `profit_amount` |
+
+### 2.1 Report traceability (Phase 10)
+
+Every question is answered by at least one read-only report in `sql/analytics/` (run with `python -m src.analytics.run_report <report>`; catalogue, KPI definitions and conventions in [analytics.md](analytics.md)). The measures above are used unchanged: revenue = `SUM(sales_amount)` (net), margin = `SUM(profit_amount) / SUM(sales_amount)`, AOV = revenue / distinct orders.
+
+| # | Report(s) |
+|---|---|
+| BR-01 Total revenue | `kpi/01_kpi_scorecard` |
+| BR-02 Total orders | `kpi/01_kpi_scorecard` |
+| BR-03 Products sold | `kpi/01_kpi_scorecard`, `products/01_product_ranking`, `products/02_category_performance` |
+| BR-04 Monthly performance | `sales/01_monthly_trend`, `sales/03_period_ranking` |
+| BR-05 Yearly performance | `sales/02_yearly_trend`, `sales/03_period_ranking` |
+| BR-06 Top-selling products | `profitability/03_loss_making_products`, `profitability/04_profit_contributors`, `products/01_product_ranking` |
+| BR-07 Top customers | `profitability/04_profit_contributors`, `customers/01_customer_summary`, `customers/02_customer_ranking`, `customers/04_purchase_frequency`, `customers/05_rfm_segmentation`, `customers/06_cohort_retention` |
+| BR-08 Sales by category | `products/02_category_performance`, `products/03_discount_vs_profit`, `regional/03_region_category` |
+| BR-09 Sales by city or region | `profitability/04_profit_contributors`, `regional/01_region_performance`, `regional/02_state_city_performance`, `regional/03_region_category` |
+| BR-10 Average order value | `kpi/01_kpi_scorecard`, `sales/01_monthly_trend`, `sales/02_yearly_trend`, `customers/02_customer_ranking`, `customers/03_segment_performance`, `regional/01_region_performance` |
+| BR-11 Discount analysis | `kpi/01_kpi_scorecard`, `profitability/01_profit_summary`, `profitability/02_discount_impact`, `products/02_category_performance`, `products/03_discount_vs_profit` |
+| BR-12 Profit analysis | `kpi/01_kpi_scorecard`, `sales/01_monthly_trend`, `sales/02_yearly_trend`, `profitability/01_profit_summary`, `profitability/02_discount_impact`, `profitability/03_loss_making_products`, `profitability/04_profit_contributors`, `products/02_category_performance`, `products/03_discount_vs_profit`, `regional/01_region_performance`, `regional/02_state_city_performance`, `regional/03_region_category` |
+| BR-13 Segment analysis | `customers/01_customer_summary`, `customers/03_segment_performance`, `customers/05_rfm_segmentation`, `customers/06_cohort_retention` |
+| BR-14 Shipping lead time | `shipping/01_ship_mode_performance`, `shipping/02_shipping_duration`, `shipping/03_shipping_trend` (order grain, calendar days; no SLA is defined, so none is assessed) |
+| BR-15 Ship-mode mix and margin | `shipping/01_ship_mode_performance`, `shipping/03_shipping_trend` |
 
 ---
 
