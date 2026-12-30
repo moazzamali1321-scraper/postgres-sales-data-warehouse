@@ -112,6 +112,8 @@ flowchart LR
 | `audit.watermark` ✅ Phase 5 | Per source: last loaded batch, the load that moved it, and the latest loaded `order_date` |
 | `audit.rejected_rows` ✅ Phase 4 | Rejected records with the failed rule, column and original value |
 | `audit.dq_results` ✅ Phase 4 | Result of every data quality check per batch (code, name, severity, status, affected count, JSON details) |
+| `audit.quality_run` ✅ Phase 8 | One row per recorded reconciliation run (`reconcile_warehouse --record`): every H-check result, the H14 fingerprint and outcome (insert-only) |
+| `audit.quality_baseline` ✅ Phase 8 | Trusted H14 fingerprints per source: `automatic` (passed runs) or explicitly `accepted` (failed H14, with reason and user; insert-only) |
 
 ---
 
@@ -154,7 +156,7 @@ Full details: [etl_strategy.md](etl_strategy.md).
 
 Both environments run the **same code**. Differences are isolated in configuration (`.env`): host, port, database name, user and password. Paths are built with `pathlib` so they work on both Windows and Linux. Setup steps: [environment_setup.md](environment_setup.md).
 
-### 4.1 Database layout (Phase 2 schemas, Phase 3 star schema, Phase 4 staging and audit, Phase 5 load tables, Phase 6 and 7 views)
+### 4.1 Database layout (Phase 2 schemas, Phase 3 star schema, Phase 4 staging and audit, Phase 5 load tables, Phase 6 and 7 views, Phase 8 quality tables)
 
 | Object | Name | Purpose | Created in |
 |---|---|---|---|
@@ -165,13 +167,14 @@ Both environments run the **same code**. Differences are isolated in configurati
 | Tables | `warehouse.dim_date`, `dim_customer`, `dim_product`, `dim_location`, `dim_ship_mode`, `fact_sales` | Star schema ([data_model.md](data_model.md)) | Phase 3 |
 | Reference data | 1,826 `dim_date` rows; one Unknown member (key `-1`) in each non-date dimension | Seeded by DDL scripts 07–08 | Phase 3 |
 | Tables | `staging.stg_sales_raw`, `staging.stg_sales_clean`, `audit.batch_log`, `audit.rejected_rows`, `audit.dq_results` | Extraction and staging ([data_model.md](data_model.md) §8) | Phase 4 |
-| View, functions | `staging.v_stg_sales_raw_fields`; `staging.try_parse_int`, `try_parse_decimal4`, `try_parse_mdy_date` | Typed, trimmed access to raw records | Phase 4 |
+| View, functions | `staging.v_stg_sales_raw_fields`; `staging.try_parse_int`, `try_parse_decimal4`, `try_parse_mdy_date` (inlinable, not `STRICT`, since Phase 9) | Typed, trimmed access to raw records | Phase 4 (Phase 9) |
 | Tables | `audit.load_log`, `audit.load_check_results`, `audit.watermark`; FK `fact_sales.batch_id` → `audit.batch_log` | Warehouse load ([data_model.md](data_model.md) §8.7) | Phase 5 |
 | View | `warehouse.v_fact_sales_measures` (fact measures plus `unit_price_gross`, `unit_price_net`; nothing stored) | Reporting ([data_model.md](data_model.md) §4.1) | Phase 6 |
 | View | `audit.v_incremental_load_audit` (one row per batch and load attempt; nothing stored) | Incremental-load audit ([data_model.md](data_model.md) §8.8) | Phase 7 |
+| Tables, view | `audit.quality_run`, `audit.quality_baseline` (insert-only); `audit.v_quality_check_history` (one row per recorded run and check) | Data quality history and trusted baselines ([data_model.md](data_model.md) §8.9–8.10) | Phase 8 |
 | Test database | `sales_warehouse_test` | Integration tests only (name must end with `_test`) | Phase 2 |
 
-Source data reaches staging through `extract_stage` (Phase 4) and the star schema through `load_warehouse` (Phase 5); the main database was loaded on 2026-12-27 (9,994 facts). `reconcile_warehouse` (Phase 6) checks the whole warehouse against all loaded batches without writing anything ([etl_strategy.md](etl_strategy.md) §9.3). Phase 7 keeps this architecture: loading stays batch-incremental (one extraction batch at a time, batch-based watermark), and `audit.v_incremental_load_audit` reports its history ([etl_strategy.md](etl_strategy.md) §7.3).
+Source data reaches staging through `extract_stage` (Phase 4) and the star schema through `load_warehouse` (Phase 5); the main database was loaded on 2026-12-27 (9,994 facts). `reconcile_warehouse` (Phase 6) checks the whole warehouse against all loaded batches without writing anything ([etl_strategy.md](etl_strategy.md) §9.3). Phase 7 keeps this architecture: loading stays batch-incremental (one extraction batch at a time, batch-based watermark), and `audit.v_incremental_load_audit` reports its history ([etl_strategy.md](etl_strategy.md) §7.3). Phase 8 extends the reconciliation to H01–H14 (staging evidence, watermark, dimension attributes and provenance, unexpected changes against a trusted SHA-256 baseline); the checks stay read-only, and only the opt-in `--record` and the explicit `accept_quality_baseline` write audit rows ([etl_strategy.md](etl_strategy.md) §9.4–9.7).
 
 ### 4.2 Database access components
 
@@ -188,8 +191,11 @@ flowchart LR
     SQL["sql/setup/*.sql<br/>sql/ddl/warehouse/*.sql<br/>sql/ddl/audit|staging|load/*.sql"] --> INIT
     TQ["sql/transform/*.sql<br/>sql/quality/*.sql"] --> EXT
     LQ["sql/load/*.sql<br/>sql/load_quality/*.sql"] --> LOAD
-    CON --> REC["etl/reconcile_warehouse.py<br/>read-only full-history<br/>checks H01-H09"]
+    CON --> REC["etl/reconcile_warehouse.py<br/>read-only full-history<br/>checks H01-H14"]
     RQ["sql/reconcile/*.sql"] --> REC
+    REC -->|"--record"| QR["etl/quality_runs.py<br/>quality runs, baselines,<br/>locks"]
+    ACC["etl/accept_quality_baseline.py<br/>explicit acceptance"] --> QR
+    QR --> CON
     SPEC["schema_spec.py<br/>expected structure"] --> VER
 ```
 
@@ -201,7 +207,7 @@ flowchart LR
 
 ## 5. Planned Project Structure
 
-> ✅ = exists now (after Phase 7). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
+> ✅ = exists now (after Phase 8). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
 
 ```text
 D:\postgres-sales-data-warehouse\
@@ -223,10 +229,11 @@ D:\postgres-sales-data-warehouse\
 │   ├── ddl\audit\               ✅ batch_log, rejected_rows, dq_results
 │   ├── ddl\staging\             ✅ stg_sales_raw, typed view + parse functions, stg_sales_clean
 │   ├── ddl\load\                ✅ load_log, load_check_results, watermark, fact_sales.batch_id FK, incremental audit view (Phase 7)
+│   ├── ddl\quality\             ✅ quality_run, quality_baseline, quality history view (Phase 8)
 │   ├── transform\               ✅ R01–R13 rejections, clean load (insert-only)
 │   ├── load\                    ✅ admission (locks, state), dimension and fact UPSERTs, watermark
 │   ├── load_quality\            ✅ L01–L10 load checks (read-only)
-│   ├── reconcile\               ✅ H01–H09 full-history reconciliation (read-only, Phase 6)
+│   ├── reconcile\               ✅ H01–H14 full-history reconciliation (read-only; Phase 6, H10–H14 Phase 8)
 │   ├── quality\                 ✅ B01–B04, W01–W05, I01–I04 (read-only)
 │   └── analytics\               # BR-01 … BR-15 queries
 ├── src\                         ✅ Python package
@@ -234,11 +241,11 @@ D:\postgres-sales-data-warehouse\
 │   ├── database\                ✅ config, connection, init_db, check_connection, schema_spec, verify_schema
 │   └── etl\                     ✅ source_spec, source_file, batch_log, staging_loader, validation, extract_stage;
 │                                   load_spec, load_log, warehouse_loader, load_checks, load_warehouse (Phase 5);
-│                                   reconcile_warehouse (Phase 6)
+│                                   reconcile_warehouse (Phase 6); quality_runs, accept_quality_baseline (Phase 8)
 ├── tests\                       ✅ unit\ (no DB) and integration\ (dedicated *_test DB only)
 ├── config\                      # non-secret config files, if ever needed
 ├── scripts\                     # one-off utilities (e.g. batch file splitter)
-├── logs\                        ✅ rotating log files: extract_stage.log, load_warehouse.log (git-ignored)
+├── logs\                        ✅ rotating log files: extract_stage.log, load_warehouse.log, reconcile_warehouse.log, accept_quality_baseline.log (git-ignored)
 └── .venv\                       # created on each machine; never copied (git-ignored)
 ```
 
@@ -255,3 +262,18 @@ D:\postgres-sales-data-warehouse\
 | Auditability | Every row in `fact_sales` carries the `batch_id` that last wrote it |
 | Security | Credentials only via environment variables or `.env`; parameterised SQL everywhere |
 | Portability | Same code in cloud and on Windows; configuration-only differences |
+
+---
+
+## 7. Performance (Phase 9)
+
+Phase 9 kept every layer, table, check and lock of Phases 1–8 and changed only how PostgreSQL plans the existing SQL:
+
+| Component | Change | Effect (cloud, PostgreSQL 16.16) |
+|---|---|---|
+| Extraction (`extract_stage`) | `ANALYZE (SKIP_LOCKED)` of the staging key columns inside the batch transaction, before the checks | Repeated extraction of the full file 52–72 s → about 2–3 s (I01, B04, I03 no longer use 1-row estimates) |
+| Load (`load_warehouse`) | `ANALYZE (SKIP_LOCKED)` of `fact_sales` and the four written dimensions inside the load transaction, before L04–L10 | Loads slightly faster; a reconciliation right after a load no longer meets stale statistics (H12 14.5 s → 0.11 s, H06 about 1 s → 14 ms) |
+| Typed view | Parse functions no longer `STRICT`, so they are inlined | Parsing about 4× faster |
+| Reconciliation (`reconcile_warehouse`) | `SET LOCAL jit = off` inside the read-only snapshot; H10, H12, H13 rewritten to exact hashed or keyed comparisons | Full reconciliation at 12 batches 10.3 s → 4.9 s |
+
+Statistics are refreshed with `SKIP_LOCKED`, so a refresh never waits for another session: a table that is locked by a concurrent batch or by autovacuum is skipped, which can only make that batch's plans slower, never its results different. JIT is disabled only for the reconciliation transaction; no server setting is changed. Details, benchmarks and limitations: [etl_strategy.md §14](etl_strategy.md#14-performance-phase-9).

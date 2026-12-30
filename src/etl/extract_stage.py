@@ -280,6 +280,7 @@ def _process_batch(config, control, path, batch_id, sha, force, max_reject_pct) 
             if file_sha256(path) != sha:
                 raise SourceFileError("F02", "File changed during extraction")
             validation.run_transforms(work, batch_id)
+            validation.refresh_statistics(work)  # Phase 9: plans of the checks below see this batch
             results += validation.rule_results(work, batch_id)
             results += validation.run_quality_checks(work, batch_id, rows_read, max_reject_pct)
             counts = validation.batch_counts(work, batch_id)

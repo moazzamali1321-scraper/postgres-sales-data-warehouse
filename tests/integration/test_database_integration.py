@@ -60,7 +60,8 @@ def test_tables_per_schema_after_phase_5(initialised_test_db):
     """Phase 3 created the six star-schema tables in warehouse; Phase 4 (P4-10) adds
     two staging tables (raw, clean) and three audit tables (batch_log,
     rejected_rows, dq_results); Phase 5 adds three audit tables (load_log,
-    load_check_results, watermark)."""
+    load_check_results, watermark); Phase 8 adds two (quality_run,
+    quality_baseline)."""
     with database_connection(initialised_test_db) as conn:
         rows = dict(
             conn.execute(
@@ -70,7 +71,7 @@ def test_tables_per_schema_after_phase_5(initialised_test_db):
                 (list(REQUIRED_SCHEMAS),),
             ).fetchall()
         )
-    assert rows == {"staging": 2, "warehouse": 6, "audit": 6}
+    assert rows == {"staging": 2, "warehouse": 6, "audit": 8}
 
 
 def test_run_checks_reports_success(initialised_test_db):

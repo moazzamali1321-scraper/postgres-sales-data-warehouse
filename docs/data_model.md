@@ -1,6 +1,6 @@
 # Data Model – Star Schema
 
-**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25). Load tables and the `fact_sales.batch_id` foreign key (§8.7) implemented in Phase 5 (2026-12-27). Measure mapping and the unit-price view `warehouse.v_fact_sales_measures` (§4.1) added in Phase 6 (2026-12-28). The incremental-load audit view `audit.v_incremental_load_audit` (§8.8) added in Phase 7 (2026-12-28).
+**Phase:** designed in Phase 1; **implemented in Phase 3** (2026-12-24). Staging and audit tables (§8) implemented in Phase 4 (2026-12-25). Load tables and the `fact_sales.batch_id` foreign key (§8.7) implemented in Phase 5 (2026-12-27). Measure mapping and the unit-price view `warehouse.v_fact_sales_measures` (§4.1) added in Phase 6 (2026-12-28). The incremental-load audit view `audit.v_incremental_load_audit` (§8.8) added in Phase 7 (2026-12-28). The quality tables `audit.quality_run`, `audit.quality_baseline` (§8.9) and the view `audit.v_quality_check_history` (§8.10) added in Phase 8 (2026-12-30).
 **Target schema:** `warehouse` (PostgreSQL)
 **DDL:** [`sql/ddl/warehouse/`](../sql/ddl/warehouse/) · **Machine-readable spec:** [`src/database/schema_spec.py`](../src/database/schema_spec.py) · **Check:** `python -m src.database.verify_schema`
 
@@ -390,7 +390,7 @@ No project code deletes, truncates or updates these rows. This is not enforced b
 
 ### 8.3 `staging.v_stg_sales_raw_fields` and parse functions
 
-View over `stg_sales_raw` with the 21 fields trimmed and named (`row_id` … `profit`), plus `row_id_int`, `order_date_parsed`, `ship_date_parsed`, `quantity_int`, `sales_num`, `discount_num`, `profit_num` and `postal_code_5`. The parse functions `staging.try_parse_int`, `try_parse_decimal4` and `try_parse_mdy_date` return NULL instead of raising.
+View over `stg_sales_raw` with the 21 fields trimmed and named (`row_id` … `profit`), plus `row_id_int`, `order_date_parsed`, `ship_date_parsed`, `quantity_int`, `sales_num`, `discount_num`, `profit_num` and `postal_code_5`. The parse functions `staging.try_parse_int`, `try_parse_decimal4` and `try_parse_mdy_date` return NULL instead of raising. They are `LANGUAGE sql IMMUTABLE PARALLEL SAFE` and, since Phase 9, **not `STRICT`**: a `STRICT` SQL function whose body is a `CASE` cannot be inlined by the planner, so every call was a real function call. Each body already returns NULL for a NULL argument (the regular-expression test of its `CASE` is NULL, so the `CASE` returns NULL), so the results are identical; an integration test compares both definitions on every distinct source value plus edge cases. `init_db` replaces the definitions on an existing database (`CREATE OR REPLACE FUNCTION`), and `verify_schema` reports a function that is still `STRICT`.
 
 ### 8.4 `staging.stg_sales_clean`: typed valid records
 
@@ -460,3 +460,45 @@ Read-only view (`sql/ddl/load/05_v_incremental_load_audit.sql`, applied by `init
 | `watermark_advanced` | true for a `SUCCESS` normal load; false for `FAILED` loads and reprocesses; NULL while `RUNNING` or without a load |
 | `previous_watermark_batch_id`, `new_watermark_batch_id`, `previous_last_order_date`, `new_last_order_date` | The watermark before and after the attempt, rebuilt from the loads of the source in `load_id` order: the highest batch of the earlier advancing loads, and the latest clean order date of those batches (the `GREATEST` rule of the advance). NULL before the first load; the `new_` values are NULL while `RUNNING` |
 | `is_current_watermark_load` | The load is `audit.watermark.last_load_id` of its source **now**: the current watermark pointer, not a historical value. A load that was current turns false once a later load advances or reprocesses the watermark. All other columns describe the attempt itself and do not change after later loads |
+
+### 8.9 Quality tables – implemented in Phase 8
+
+Created by `init_db` from `sql/ddl/quality/01`–`02` (applied after the load DDL, idempotent) and checked by `verify_schema` ("Quality objects PASSED"). Both are **insert-only**: written only by `reconcile_warehouse --record` and `accept_quality_baseline` ([etl_strategy.md](etl_strategy.md) §9.5–9.6); no project code updates or removes their rows.
+
+**`audit.quality_run`**: one row per recorded reconciliation run (exit 0 or 3).
+
+| Columns | Meaning |
+|---|---|
+| `run_id` | Identity key |
+| `source_name`, `expect_baseline` | The source reconciled and whether H09 ran |
+| `snapshot_started_at`, `checks_finished_at`, `recorded_at`, `db_snapshot` | Start of the read-only snapshot (`now()` inside it), end of the last check, time of recording, `pg_current_snapshot()` |
+| `passed`, `exit_code`, `read_only_verified` | Run outcome (`passed` = exit 0 and verified read-only) |
+| `success_load_count`, `max_success_load_id` | `SUCCESS` loads visible in the snapshot (all sources) |
+| `fingerprint_version`, `observed_fingerprint`, `fingerprint_tables` | The H14 fingerprint (`sha256-v1`) and its table digests |
+| `results` | JSON object per check code: `name`, `severity`, `status`, `affected_count`, `details` |
+| `h14_status`, `h14_outcome`, `compared_baseline_id` | The H14 result and the baseline it compared with |
+
+Constraints keep the H14 columns equal to `results.H14` (`ck_quality_run_h14_values`), allow only the seven H14 outcomes with their status, and tie `passed` to exit 0 and the read-only proof. Index `ix_quality_run_source_snapshot (source_name, snapshot_started_at DESC)`.
+
+**`audit.quality_baseline`**: insert-only history of trusted fingerprints per source; H14 uses the latest row (`effective_snapshot_at DESC, baseline_id DESC`, index `ix_quality_baseline_source_effective`).
+
+| Columns | Meaning |
+|---|---|
+| `baseline_id`, `run_id`, `kind` | Identity key, the run it was made from, `automatic` (passed run, by `--record`) or `accepted` (failed H14, by `accept_quality_baseline`) |
+| `source_name`, `effective_snapshot_at`, `fingerprint_version`, `fingerprint`, `fingerprint_tables`, `success_load_count`, `run_passed`, `run_h14_status` | Copied from the run; the composite foreign key `fk_quality_baseline_run` guarantees every copied value equals the run's |
+| `accepted_by`, `accepted_db_user`, `reason`, `accepted_at` | Required exactly for `accepted` rows (`ck_quality_baseline_acceptance`) |
+| `created_at` | Insert time |
+
+`ck_quality_baseline_kind_run` allows `automatic` only for a passed run and `accepted` only for a run whose H14 failed, so a failed fingerprint can never become trusted automatically.
+
+### 8.10 `audit.v_quality_check_history` – implemented in Phase 8
+
+Read-only view (`sql/ddl/quality/03_v_quality_check_history.sql`, applied by `init_db` after the quality tables, checked by `verify_schema` with the quality objects). **Grain:** one row per recorded run and check code in its `results` (H09 only for `--expect-baseline` runs). Nothing is stored.
+
+| Columns | Meaning |
+|---|---|
+| `run_id`, `source_name`, `snapshot_started_at`, `recorded_at`, `expect_baseline`, `run_passed`, `exit_code`, `read_only_verified`, `success_load_count` | The run |
+| `check_code`, `check_name`, `severity`, `check_status`, `affected_count`, `details` | The check result |
+| `h14_status`, `h14_outcome`, `compared_baseline_id` | The run's H14 result (repeated on each check row) |
+| `baseline_id`, `baseline_kind`, `accepted_by`, `accepted_db_user`, `acceptance_reason`, `accepted_at` | The baseline made from this run, if any |
+| `h14_detection`, `resolved_by_baseline_id` | NULL when H14 passed; for a failed H14 `open`, or `resolved` once a baseline of the source is effective at or after the run's snapshot (the earliest such baseline) |

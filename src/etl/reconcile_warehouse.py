@@ -12,26 +12,43 @@ UPSERT history:
     H06 dimension references     no Unknown (-1) or dangling dimension or date key
     H07 measure identities       the approved measure definitions hold on every fact
     H08 totals                   information only
+    H10 staging evidence         raw, clean and rejected evidence of every loaded batch is intact (Phase 8)
+    H11 watermark                the watermark agrees with the successful load history (Phase 8)
+    H12 dimension attributes     Type 1 attributes of delivered dimension members are current (Phase 8)
+    H13 dimension provenance     every dimension member comes from successfully loaded data (Phase 8)
+    H14 unexpected changes       no change since the trusted baseline except through loads (Phase 8)
     H09 baseline (--expect-baseline)  totals equal the documented raw-file baseline
+
+Run order: H01-H08, then the Phase 8 checks (H10-H14), then H09 when requested.
 
 "Eligible Row IDs" are the DISTINCT Row IDs of the loaded batches' clean rows,
 so an earlier version of a Row ID is history, never a missing fact.
 
 Read-only by construction: one ``REPEATABLE READ READ ONLY`` transaction (a
 single consistent snapshot; PostgreSQL rejects any write), ended by ROLLBACK.
-No advisory lock is taken and no lock_timeout is changed, so a running load or
+No advisory lock is taken and no lock_timeout is changed (only ``SET LOCAL jit = off``,
+Phase 9, which ends with the rollback), so a running load or
 extraction is never blocked or affected. At the end the command checks that the
 transaction was never assigned a transaction id (``pg_current_xact_id_if_assigned()``
 is NULL), which PostgreSQL does only for transactions that write.
+
+Recording (Phase 8, ``--record``, opt-in): after the snapshot has been rolled
+back, the completed run (passed or failed) is written on a separate connection
+to ``audit.quality_run``, plus an automatic trusted baseline for a passed run
+whose state is new (src/etl/quality_runs.py). Without ``--record`` nothing is
+ever written.
 
 Usage (from the project root)::
 
     python -m src.etl.reconcile_warehouse                    # main database
     python -m src.etl.reconcile_warehouse --expect-baseline  # also compare with business_requirements.md §4
     python -m src.etl.reconcile_warehouse --test             # TEST_DB_* settings
+    python -m src.etl.reconcile_warehouse --record           # also record the run (writes audit rows)
 
 Exit codes: 0 all checks passed; 1 configuration error; 2 cannot connect;
-3 a reconciliation check failed; 4 unexpected error.
+3 a reconciliation check failed (also when it could then not be recorded);
+4 unexpected error (e.g. tables missing: run init_db); 6 all checks passed but
+the run could NOT be recorded (--record only).
 """
 
 from __future__ import annotations
@@ -43,6 +60,7 @@ import sys
 import traceback
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -60,6 +78,7 @@ from src.database.config import (
     load_log_level,
 )
 from src.database.connection import DatabaseConnectionError, get_connection
+from src.etl.quality_runs import record_run
 from src.etl.source_spec import SOURCE_NAME
 from src.etl.validation import check_status
 from src.logging_config import configure_logging
@@ -69,6 +88,7 @@ logger = logging.getLogger(__name__)
 RECONCILE_DIR = PROJECT_ROOT / "sql" / "reconcile"
 DEFAULT_LOG_FILE = PROJECT_ROOT / "logs" / "reconcile_warehouse.log"
 EXIT_OK, EXIT_CONFIG, EXIT_CONNECT, EXIT_MISMATCH, EXIT_UNEXPECTED = 0, 1, 2, 3, 4
+EXIT_NOT_RECORDED = 6  # Phase 8, decision D1: passed, but --record failed
 
 
 @dataclass(frozen=True)
@@ -92,9 +112,26 @@ RECONCILE_CHECKS: dict[str, ReconcileCheck] = {
     "H07": ReconcileCheck("Approved measure identities hold", "BLOCKING", "h07_measure_identities.sql"),
     "H08": ReconcileCheck("Warehouse totals", "INFO", "h08_totals.sql"),
     "H09": ReconcileCheck("Totals equal the documented raw-file baseline", "BLOCKING", "h09_baseline.sql"),
+    # Phase 8 (data quality & validation)
+    "H10": ReconcileCheck("Staging evidence of every loaded batch is intact", "BLOCKING",
+                          "h10_staging_evidence.sql"),
+    "H11": ReconcileCheck("Watermark agrees with the successful load history", "BLOCKING", "h11_watermark.sql"),
+    "H12": ReconcileCheck("Dimension attributes equal the latest delivering load", "BLOCKING",
+                          "h12_dimension_attributes.sql"),
+    "H13": ReconcileCheck("Dimension members come from successfully loaded data", "BLOCKING",
+                          "h13_dimension_provenance.sql"),
+    "H14": ReconcileCheck("Unexpected warehouse changes", "BLOCKING", "h14_unexpected_changes.sql"),
 }
-CORE_CHECKS: tuple[str, ...] = ("H01", "H02", "H03", "H04", "H05", "H06", "H07", "H08")
+# Run order: H01-H08, then the Phase 8 checks, then H09 (only with --expect-baseline).
+CORE_CHECKS: tuple[str, ...] = (
+    "H01", "H02", "H03", "H04", "H05", "H06", "H07", "H08", "H10", "H11", "H12", "H13", "H14",
+)
 BASELINE_CHECK = "H09"
+
+# Phase 9 (Step 4A): JIT compilation cost more than it saved (H13 1.5 s -> 0.3 s,
+# H14 1.4 s -> 0.7 s, H06 95 -> 13 ms without it). Transaction-scoped: SET LOCAL
+# ends with the rollback; no server or session setting changes; writes nothing.
+DISABLE_JIT = "SET LOCAL jit = off"
 
 # Raw-file baseline: business_requirements.md §4 (exact values; the Phase 4 B04
 # and Phase 5 real-file results). Compared exactly by H09.
@@ -143,6 +180,11 @@ class ReconcileReport:
     results: list[ReconcileResult]
     source_name: str
     wrote_nothing: bool  # no transaction id was ever assigned
+    # Phase 8 snapshot evidence (recorded by --record), taken inside the snapshot
+    expect_baseline: bool = False
+    snapshot_started_at: datetime | None = None  # now(): start of the snapshot transaction
+    checks_finished_at: datetime | None = None  # clock_timestamp() after the last check
+    db_snapshot: str | None = None  # pg_current_snapshot() of the snapshot
 
     @property
     def passed(self) -> bool:
@@ -189,11 +231,16 @@ def run_reconciliation(
         conn.read_only = True
         codes = CORE_CHECKS + ((BASELINE_CHECK,) if expect_baseline else ())
         params: dict[str, Any] = {"source_name": source_name, **BASELINE}
+        conn.execute(DISABLE_JIT)  # first statement: begins the read-only snapshot transaction
         results = _run_checks(conn, codes, params)
+        # in REPEATABLE READ both belong to the transaction: its start time and its snapshot
+        started, finished, snapshot = conn.execute(
+            "SELECT now(), clock_timestamp(), pg_current_snapshot()::text").fetchone()
         if after_checks is not None:
             after_checks(conn)
         wrote_nothing = conn.execute("SELECT pg_current_xact_id_if_assigned() IS NULL").fetchone()[0]
-        return ReconcileReport(results, source_name, bool(wrote_nothing))
+        return ReconcileReport(results, source_name, bool(wrote_nothing), expect_baseline=expect_baseline,
+                               snapshot_started_at=started, checks_finished_at=finished, db_snapshot=snapshot)
     finally:
         try:
             conn.rollback()
@@ -233,10 +280,14 @@ def _log_report(report: ReconcileReport) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """Command-line entry point. Returns a process exit code (see module docstring)."""
-    parser = argparse.ArgumentParser(description="Read-only full-history reconciliation of the warehouse.")
+    parser = argparse.ArgumentParser(
+        description="Full-history reconciliation of the warehouse (read-only unless --record).")
     parser.add_argument("--test", action="store_true", help="Use the test database (TEST_DB_* settings)")
     parser.add_argument("--expect-baseline", action="store_true",
                         help="Also require the totals of business_requirements.md section 4 (full raw file loaded)")
+    parser.add_argument("--record", action="store_true",
+                        help="After the read-only run, record it in audit.quality_run (and an automatic baseline "
+                             "for a passed run with a new state)")
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Path to the .env file")
     parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE, help="Rotating log file")
     args = parser.parse_args(argv)
@@ -253,21 +304,46 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Configuration error: %s", exc)
         return EXIT_CONFIG
 
-    logger.info("Reconciling source %r in %s (read-only%s)", SOURCE_NAME, config.safe_target,
-                ", with baseline" if args.expect_baseline else "")
+    logger.info("Reconciling source %r in %s (read-only%s%s)", SOURCE_NAME, config.safe_target,
+                ", with baseline" if args.expect_baseline else "",
+                "; the completed run will then be recorded" if args.record else "")
     try:
         report = run_reconciliation(config, source_name=SOURCE_NAME, expect_baseline=args.expect_baseline)
     except DatabaseConnectionError as exc:
         logger.error("%s", exc)
         return EXIT_CONNECT
-    except Exception as exc:  # e.g. the load tables are missing: run init_db first
+    except Exception as exc:  # e.g. the load or quality tables are missing: run init_db first
         logger.error("Unexpected error: %s", _clean(f"{type(exc).__name__}: {exc}", config))
-        text = "".join(traceback.format_exception(exc))
-        if config.password:
-            text = text.replace(config.password, "***")
-        logger.debug("Traceback:\n%s", text)
+        if isinstance(exc, psycopg.errors.UndefinedTable):
+            logger.error("A required table is missing (Phase 8 needs audit.quality_run and audit.quality_baseline): "
+                         "run python -m src.database.init_db first")
+        _log_traceback(exc, config)
         return EXIT_UNEXPECTED
     _log_report(report)
+    if not args.record:
+        return report.exit_code
+    return _record(config, report)
+
+
+def _log_traceback(exc: BaseException, config: DatabaseConfig) -> None:
+    text = "".join(traceback.format_exception(exc))
+    if config.password:
+        text = text.replace(config.password, "***")
+    logger.debug("Traceback:\n%s", text)
+
+
+def _record(config: DatabaseConfig, report: ReconcileReport) -> int:
+    """--record: write the completed run. Exit 3 stays 3; a passed run that cannot be recorded exits 6."""
+    try:
+        outcome = record_run(config, report)
+    except Exception as exc:
+        logger.error("Quality run NOT recorded: %s", _clean(f"{type(exc).__name__}: {exc}", config))
+        _log_traceback(exc, config)
+        return EXIT_NOT_RECORDED if report.passed else report.exit_code
+    if outcome.baseline_id is not None:
+        logger.info("Quality run %d recorded; automatic baseline %d added", outcome.run_id, outcome.baseline_id)
+    else:
+        logger.info("Quality run %d recorded; no new baseline (%s)", outcome.run_id, outcome.note)
     return report.exit_code
 
 

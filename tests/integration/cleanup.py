@@ -18,6 +18,8 @@ Phase 5 (decision P5-12) adds a per-test warehouse cleanup
 (``cleanup_loads``): load rows of the recorded batches, watermark rows of
 test sources (names starting with ``t5_``), and dimension rows created since
 the test started that no fact references (never the Unknown member, key -1).
+Phase 8 (Step 6) adds the quality rows of test sources (audit.quality_baseline,
+then audit.quality_run): insert-only in the project, removed only here.
 The same three guards apply.
 """
 
@@ -61,6 +63,12 @@ _DIMENSION_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
         ("dim_location", "location_key"),
         ("dim_ship_mode", "ship_mode_key"),
     )
+)
+
+# Phase 8 quality rows of test sources, children first (each takes the source prefix once).
+_QUALITY_STATEMENTS: tuple[tuple[str, str], ...] = (
+    ("audit.quality_baseline", "DELETE FROM audit.quality_baseline WHERE starts_with(source_name, %s)"),
+    ("audit.quality_run", "DELETE FROM audit.quality_run WHERE starts_with(source_name, %s)"),
 )
 
 _CLEANUP_STATEMENTS: tuple[tuple[str, str], ...] = (
@@ -123,9 +131,9 @@ def cleanup_loads(
 ) -> dict[str, int]:
     """Per-test warehouse cleanup (P5-12) in one transaction; batches themselves stay.
 
-    Removes the load rows of ``batch_ids``, watermark rows of test sources
-    (``t5_`` prefix) and unreferenced dimension rows created at or after
-    ``since``. Returns rows removed per table.
+    Removes the load rows of ``batch_ids``, watermark and quality rows of test
+    sources (``t5_`` prefix) and unreferenced dimension rows created at or
+    after ``since``. Returns rows removed per table.
     """
     assert_safe_test_database(configured_name, main_db_name)  # before touching the connection
     ids = sorted({int(batch_id) for batch_id in batch_ids})
@@ -133,6 +141,8 @@ def cleanup_loads(
     assert_safe_test_database(configured_name, main_db_name, live_name)
     removed: dict[str, int] = {}
     with conn.transaction():
+        for table, statement in _QUALITY_STATEMENTS:
+            removed[f"{table} (test sources)"] = conn.execute(statement, (TEST_SOURCE_PREFIX,)).rowcount
         removed["audit.watermark (test sources)"] = conn.execute(
             "DELETE FROM audit.watermark WHERE starts_with(source_name, %s)", (TEST_SOURCE_PREFIX,)
         ).rowcount

@@ -79,6 +79,18 @@ LOAD_DDL_SCRIPTS: tuple[Path, ...] = tuple(
     )
 )
 
+# Phase 8: data-quality objects (recorded reconciliation runs and trusted
+# baselines, decision D7). Applied right after the load objects, under the same
+# switch (include_load), in this explicit order.
+QUALITY_DDL_SCRIPTS: tuple[Path, ...] = tuple(
+    PROJECT_ROOT / "sql" / "ddl" / relative
+    for relative in (
+        "quality/01_quality_run.sql",
+        "quality/02_quality_baseline.sql",
+        "quality/03_v_quality_check_history.sql",
+    )
+)
+
 
 def warehouse_ddl_scripts() -> list[Path]:
     """Warehouse DDL scripts (``NN_*.sql``) in the order they must run."""
@@ -141,7 +153,8 @@ def initialise_database(
         include_warehouse: Also apply the Phase 3 warehouse DDL scripts.
         include_etl: Also apply the Phase 4 audit and staging DDL scripts.
         include_load: Also apply the Phase 5 warehouse-load DDL scripts (needs
-            the warehouse and ETL objects, so only applied when both are).
+            the warehouse and ETL objects, so only applied when both are),
+            followed by the Phase 8 data-quality DDL scripts.
 
     Raises:
         FileNotFoundError: If ``include_warehouse`` is set but no DDL scripts exist.
@@ -160,6 +173,8 @@ def initialise_database(
             apply_sql_script(config, script)
     if include_load and include_warehouse and include_etl:
         for script in LOAD_DDL_SCRIPTS:
+            apply_sql_script(config, script)
+        for script in QUALITY_DDL_SCRIPTS:
             apply_sql_script(config, script)
 
 

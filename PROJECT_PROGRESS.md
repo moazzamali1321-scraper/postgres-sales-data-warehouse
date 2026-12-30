@@ -2,7 +2,7 @@
 
 **Project:** PostgreSQL Sales Data Warehouse
 **Location:** `D:\postgres-sales-data-warehouse`
-**Last updated:** 2026-12-28
+**Last updated:** 2026-12-30
 
 ---
 
@@ -16,14 +16,146 @@
 | 4 | Data Extraction & Staging | ✅ **Completed: cloud verified and locally verified** (2026-12-26) | ✅ 373/373 pytest passed (×2 runs) before the audit fixes; **389/389** after them + real-file extraction, `verify_schema` PASSED (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (run and reported by you, PostgreSQL 17.12): `init_db` + `verify_schema` PASSED on the test and main databases; real CSV extraction `SUCCESS` (9,994 read / staged / valid, 0 rejected); identical re-run `SKIPPED`. After the audit fixes: `init_db --test` + `verify_schema --test` PASSED and the full pytest suite **389 passed** on `sales_warehouse_test` |
 | 5 | Warehouse Loading | ✅ **Completed: cloud verified and locally verified** — commit `a6daf45` | ✅ **602/602** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real-file load with exact totals (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (confirmed by you on 2026-12-28; no local test count was provided, so none is recorded). Production load on the main database 2026-12-27: 9,994 facts, L01–L10 all `PASS` (from `logs\load_warehouse.log`) |
 | 6 | Data Transformation & Warehouse Loading | ✅ **Completed: cloud verified and locally verified** — commit `3d73ed6` | ✅ **684/684** pytest passed (×2 runs) + view DDL ×2, `verify_schema` PASSED, real-file reconciliation with exact baseline (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (confirmed by you on 2026-12-28: full test suite passed, production `verify_schema` passed, H01–H09 passed with all baseline figures matching, working tree clean after commit; no local test count was provided, so none is recorded). Log: `logs\reconcile_warehouse.log` 2026-12-28 09:47 |
-| 7 | Incremental Data Loading | 🟡 **Implemented, cloud verified and locally verified** (2026-12-28); not committed | ✅ **714/714** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real file in 14 incremental batches with exact baseline (PostgreSQL 16.16) | ✅ **Verified on Windows 11**: 713 full-suite tests passed plus the new regression test run separately (1 passed); the 714-test suite was not run locally in one go. Test and main database `init_db` and `verify_schema` PASSED; H01–H09 PASS with every baseline figure matching (details in the Phase 7 section) |
-| 8+ | Defined by future phase prompts | ⏸️ Not started | – | – |
+| 7 | Incremental Data Loading | ✅ **Implemented, cloud verified and locally verified** (2026-12-28); committed — `752b538` | ✅ **714/714** pytest passed (×2 runs) + DDL ×2 on a fresh database, `verify_schema` PASSED, real file in 14 incremental batches with exact baseline (PostgreSQL 16.16) | ✅ **Verified on Windows 11**: 713 full-suite tests passed plus the new regression test run separately (1 passed); the 714-test suite was not run locally in one go. Test and main database `init_db` and `verify_schema` PASSED; H01–H09 PASS with every baseline figure matching (details in the Phase 7 section) |
+| 8 | Data Quality & Validation | 🟡 **Implemented, cloud verified and locally verified** (2026-12-30); not committed | ✅ **913/913** pytest passed (×2 runs) + `init_db`/`verify_schema` on the test, a fresh and an upgraded database, real-file history H01–H14 PASS with `--expect-baseline` (PostgreSQL 16.16) | ✅ **Verified on Windows 11** (your reports): Steps 1–6 as recorded below; after Steps 7–12, **913 passed** and production reconciliation 14 checks passed |
+| 9 | Performance Optimization | 🟡 **Implemented, cloud verified and locally verified** (2026-12-30); not committed; production H14 baseline acceptance pending | ✅ **932/932** pytest passed (×2 runs) + `init_db`/`verify_schema` on the test, a fresh and an upgraded database; before/after content identical; benchmarks (PostgreSQL 16.16, cloud only) | ✅ **Verified on Windows 11** (PostgreSQL 17, your report): test `init_db`/`verify_schema` PASSED, 932 passed ×2, ruff passed, `git diff --check` clean, main `init_db`/`verify_schema` PASSED, production reconciliation 14/14 PASS (H14 `no_trusted_baseline`) |
+| 10+ | Defined by future phase prompts | ⏸️ Not started | – | – |
 
 > **Testing policy:** "Tested in cloud" = verified in the cloud development environment (PostgreSQL 16.16, Python 3.13.18). "Verified locally" = run by you on the Windows 11 PC and reported back. Claude cannot execute commands on that machine, so local results are recorded **as you reported them**.
 
 ---
 
-## Phase 7 – Incremental Data Loading 🟡 implemented, cloud verified and locally verified (2026-12-28); not committed
+## Phase 9 – Performance Optimization 🟡 implemented, cloud verified and locally verified (2026-12-30); not committed; production H14 baseline acceptance pending
+
+**Objective:** remove the bottlenecks found by the Phase 9 audit (Step 1, read-only) without changing any result, quality rule, fingerprint or concurrency guarantee. All approved optimization steps (1, 2, 3 and 4A–4D) were implemented and completed in one round on top of the Phase 8 working tree (branch `master`, base commit `752b538`). No production data was changed, no server setting was changed, no index or dependency was added, and nothing has been committed or pushed.
+
+### Optimizations
+
+| Step | Change | Files |
+|---|---|---|
+| 1 | `ANALYZE (SKIP_LOCKED)` of the staging key columns inside the extraction transaction, after the clean load and before I01/B04/I03 and every other check | `src/etl/validation.py`, `src/etl/extract_stage.py` |
+| 2 | `ANALYZE (SKIP_LOCKED)` of `fact_sales` and the four written dimensions inside the load transaction, after the fact UPSERT and before L04–L10 (chosen over post-commit: the post-load checks benefit and the statistics commit atomically with the load) | `src/etl/warehouse_loader.py`, `src/etl/load_warehouse.py` |
+| 3 | `STRICT` removed from the three parse functions so they are inlined; `verify_schema` checks volatility and strictness; `init_db` upgrades existing databases | `sql/ddl/staging/02_v_stg_sales_raw_fields.sql`, `src/database/schema_spec.py`, `src/database/verify_schema.py` |
+| 4A | `SET LOCAL jit = off` inside the read-only reconciliation transaction only | `src/etl/reconcile_warehouse.py` |
+| 4B–4D | Exact rewrites: H13 distinct key sets, H12 hashed winner lookups, H10 one keyed `FULL JOIN` with row-wise `IS NOT DISTINCT FROM` (no digest) | `sql/reconcile/h13_dimension_provenance.sql`, `h12_dimension_attributes.sql`, `h10_staging_evidence.sql` |
+| Tests | 6 unit and 13 integration tests; the static H10/H13 SQL-shape tests now pin the new forms (no behaviour test changed) | `tests/unit/test_performance_rules.py`, `tests/integration/test_performance_optimizations.py`, `tests/unit/test_quality_rules.py`, `tests/unit/test_reconcile_rules.py` |
+| Docs | Optimizations, rationale, benchmarks, concurrency and limitations | [docs/etl_strategy.md](docs/etl_strategy.md) §14, `docs/architecture.md` §7, `docs/data_model.md` §8.3, `README.md`, this file |
+
+### Cloud verification (Claude, PostgreSQL 16.16, Python 3.13.18)
+
+- Full pytest suite **932 passed** twice (170 s and 169 s); ruff passed (`E,F,W,I,B,UP`, line length 120); `git diff --check` clean; all 913 Phase 8 tests still present (collect-only comparison) plus 19 new ones.
+- `init_db` + `verify_schema` PASSED on a brand-new database (twice) and on an existing older database, where `verify_schema` first reported the three `STRICT` functions and passed after `init_db`.
+- Correctness: two cloud scratch scenarios with the Phase 8 and the Phase 9 code (full, incremental, forced replay, reprocess, rejected rows, a failed batch, `--record`, an H14 detection and its acceptance) gave identical step logs, identical quality-run results and H14 fingerprints (only the baseline timestamp differs), and identical content digests of every staging, audit, dimension and fact table by business key. One difference: on a new database, new dimension members receive their surrogate keys in a different order (now business-key order), because the dimension UPSERT has no `ORDER BY` and its plan changed with fresh statistics; no check, fingerprint or business value depends on surrogate keys, and existing keys are never renumbered (see §14.3). H10, H12 and H13 returned identical results to the Phase 8 SQL in all 188 reconciliations of the test suite (15, 13 and 5 failing scenarios included). The parse functions match their `STRICT` versions on every distinct field value of the source file plus 42 edge cases.
+- Mutation checks: 12 of 13 mutants were caught (removed refreshes, blocking `ANALYZE`, `STRICT` re-added, JIT left on, H10 one direction or a column ignored, H12 winner and missing-member lookups, H13 staging scope and product key). The surviving mutant (H10 `=` instead of `IS NOT DISTINCT FROM`) is equivalent because every compared clean column is `NOT NULL`; the null-safe form is kept to match `EXCEPT` exactly.
+- Benchmarks (**cloud PostgreSQL 16.16 only**, not local PostgreSQL 17; same harness, Phase 8 code → Phase 9 code): repeated full-file extraction 71.9 s → 2.7 s; first extraction 4.2 s → 2.5 s; full reconciliation 17.6 s → 0.8 s right after a first load, 10.3 s → 4.9 s at 12 batches; small incremental load 0.15 s → 0.18 s (refresh cost). Full table: [docs/etl_strategy.md](docs/etl_strategy.md) §14.2. Database size and Python memory unchanged.
+
+### Limitations
+
+See [docs/etl_strategy.md](docs/etl_strategy.md) §14.3: a refresh skips a table that another session has locked (correct results, possibly slower plans for that batch); a rolled-back batch can leave inflated row estimates until the next `ANALYZE`; plans can vary slightly because statistics are sampled; new surrogate keys may be numbered in another order than before; the existing Phase 5 dimension-row wait between concurrent loads of different sources is unchanged; H10, H12 and H14 still grow with the history; an existing database reports the three functions in `verify_schema` until `init_db` is run.
+
+### Local steps (for you; not run by Claude)
+
+```powershell
+python -m src.database.init_db --test ; python -m src.database.verify_schema --test
+pytest                                                    # 932 expected
+python -m ruff check --select E,F,W,I,B,UP --line-length 120 .
+git diff --check
+python -m src.database.init_db ; python -m src.database.verify_schema   # main database: replaces the 3 parse functions only
+python -m src.etl.reconcile_warehouse --expect-baseline   # read-only; 14 checks
+```
+
+### Local Windows verification (you)
+
+Reported by you on 2026-12-30 (Windows 11, PostgreSQL 17). No performance benchmark was run locally; the benchmark figures above are cloud PostgreSQL 16.16 results only.
+
+| # | Command | Result |
+|---|---|---|
+| 1 | `python -m src.database.init_db --test` | ✅ PASSED |
+| 2 | `python -m src.database.verify_schema --test` | ✅ PASSED |
+| 3 | `python -m pytest` (first run) | ✅ **932 passed** |
+| 4 | `python -m ruff check --select E,F,W,I,B,UP --line-length 120 .` | ✅ All checks passed |
+| 5 | `git diff --check` | ✅ No whitespace errors (only the normal Windows LF/CRLF warnings) |
+| 6 | `python -m pytest` (second run) | ✅ **932 passed** |
+| 7 | `python -m src.database.init_db` (main database) | ✅ PASSED |
+| 8 | `python -m src.database.verify_schema` (main database) | ✅ PASSED |
+| 9 | `python -m src.etl.reconcile_warehouse --expect-baseline` (main database) | ✅ **14 checks PASSED** (H01–H14) |
+
+- Main warehouse after the run: `dim_date` 1,826, `dim_customer` 794, `dim_product` 1,895, `dim_location` 633, `dim_ship_mode` 5, `fact_sales` 9,994.
+- Reconciliation details: H10 staging differences 0; H12 dimension mismatches 0; H13 unsupported members 0; H14 unexpected changes 0.
+- H14 outcome **`no_trusted_baseline`**; observed fingerprint `7a170f6fd48c1e63894275d360371238e20b0ea044c0e7a1a006fd55d4562ac0`.
+- **Pending:** no trusted H14 baseline has been accepted on the production database. Accepting one (`--record`, then `accept_quality_baseline`) is a separate, explicit step that has not been done.
+
+---
+
+## Phase 8 – Data Quality & Validation 🟡 implemented, cloud verified and locally verified (2026-12-30); not committed
+
+**Objective:** close the data-quality gaps of the Phase 1–7 checks (audit G1–G8) with new reconciliation checks, a recorded quality history and an explicit, audited way to trust detected changes, without changing the loader or any Phase 1–7 behaviour. Implemented one approved step at a time (Steps 1–6, each reviewed and locally verified by you), then Steps 7–12 together. No production data was changed, no baseline was accepted on any production database, and nothing has been committed or pushed.
+
+### Approved decisions applied
+
+| # | Decision |
+|---|---|
+| D1 | `--record`: exit **6** when reconciliation passed but recording failed; a failed reconciliation keeps exit 3 |
+| D2 | Only completed runs (exit 0 or 3) are recorded, failed runs included |
+| D3 | Trusted baseline per source; no automatic acceptance of a failed H14 |
+| D4 | H12 window-based candidates for concurrent sources, fixed 2-second margin (not a guaranteed bound) |
+| D5 | `batch_id` excluded from the H14 fingerprint |
+| D6 | Phase 8 DDL is required (missing table: exit 4, "run init_db") |
+| D7 | Separate DDL group `sql/ddl/quality` and `verify_quality` |
+| D8 | No loader fingerprinting, triggers or CDC |
+| 2026-12-29 | H13 support from successful loads of **any** source; customer, product and location only; Unknown member skipped; H14 check only in Steps 5–6 |
+| 2026-12-30 | Dedicated L06 failure test included (P8-09); automatic-baseline state = fingerprint version + fingerprint + `SUCCESS` load count; history view grain = run × check; all relevant docs updated |
+
+### Deliverables
+
+| Step | Item | Files |
+|---|---|---|
+| 1 | Quality tables and verification | `sql/ddl/quality/01_quality_run.sql`, `02_quality_baseline.sql`; `init_db`, `schema_spec`, `verify_schema` (`verify_quality`) |
+| 2–6 | Reconciliation checks H10–H14 (blocking) | `sql/reconcile/h10_staging_evidence.sql` … `h14_unexpected_changes.sql`; registered in `reconcile_warehouse` |
+| 7 | `reconcile_warehouse --record` | `src/etl/quality_runs.py`, `src/etl/reconcile_warehouse.py` |
+| 8 | `accept_quality_baseline` | `src/etl/accept_quality_baseline.py` |
+| 9 | `audit.v_quality_check_history` | `sql/ddl/quality/03_v_quality_check_history.sql` |
+| 10 | Quality check catalogue H01–H14 | [docs/etl_strategy.md](docs/etl_strategy.md) §9.4 (checked against the registry by a unit test) |
+| P8-09 | Dedicated L06 failure test | `tests/integration/test_load_warehouse.py::test_l06_value_mismatch_alone_blocks_and_rolls_back` |
+| 11 | Workflow, locking, insert-only and regression tests | `tests/integration/test_quality_recording.py`, `test_quality_validation.py`, `test_quality_runs.py`, `test_quality_baseline.py`; `tests/unit/test_quality_rules.py`, `test_reconcile_rules.py` |
+| 12 | Documentation | `docs/etl_strategy.md` §9.3–9.9, `docs/data_model.md` §8.9–8.10, `docs/architecture.md`, `README.md`, this file |
+
+### Cloud verification (Claude, PostgreSQL 16.16, Python 3.13.18)
+
+- Full pytest suite **913 passed** twice (218 s and 171 s); ruff passed; `git diff --check` clean.
+- `init_db --test` + `verify_schema --test`: "Quality objects PASSED: 2 quality tables, 18 constraints, 1 foreign keys, 2 indexes, 1 view(s)"; the same on a brand-new database and on an upgraded database holding the real-file history.
+- Real-file history (full load, forced replay, reprocess): all 14 checks PASS with `--expect-baseline`; `--record` added run 1 with an automatic baseline (0.03 s), run 2 recorded `unchanged` without a new baseline; reconciliation about 4 s; the view answers in milliseconds.
+- Mutation checks: every weakened rule was caught (H13/H14: 14; Steps 7–9 and P8-09: 13).
+- A transient slow plan of the Phase 4 check I01 (about 28 s) was seen in some cloud runs; it is outside Phase 8 and unchanged.
+
+### Limitations
+
+See [docs/etl_strategy.md](docs/etl_strategy.md) §9.8: the three approved H14 limitations (a change followed by a load before a recorded detection; a change reverted between runs; forged audit rows), count-based "loads since", acceptance of the latest run only, the approximate H12 window for concurrent sources, ship modes not checked by H13, and insert-only enforced by code, constraints and tests rather than triggers.
+
+### Local steps (for you; not run by Claude)
+
+```powershell
+python -m src.database.init_db --test ; python -m src.database.verify_schema --test
+pytest                                                    # 913 expected
+python -m src.etl.reconcile_warehouse --test --record     # writes test-database audit rows only
+python -m src.database.init_db ; python -m src.database.verify_schema   # main database: adds the view
+python -m src.etl.reconcile_warehouse --expect-baseline   # read-only; 14 checks
+```
+
+`--record` on the main database starts the production quality history; acceptance there is a deliberate decision after reviewing a failed H14 run.
+
+### Local Windows verification (you)
+
+- Step 1: `init_db --test` and `verify_schema --test` PASSED; 55 focused and 773 full-suite tests passed; ruff passed; `git diff --check` clean.
+- Step 2 (H10): 73 focused and 797 full-suite tests passed; test reconciliation 9 checks, production 10 checks passed; production H10: 9,994 clean rows, zero differences.
+- Step 3 (H11): 95 focused and 821 full-suite tests passed; test reconciliation 10 checks, production 11 checks passed.
+- Step 4 (H12): 841 full-suite tests passed; test reconciliation 11 checks, production 12 checks passed.
+- Steps 5–6 (H13, H14): 879 full-suite tests passed; production schema verified; production reconciliation 14 checks passed; ruff passed.
+- Steps 7–12: full suite **913 passed**; production reconciliation 14 checks passed.
+
+---
+
+## Phase 7 – Incremental Data Loading ✅ implemented, cloud verified and locally verified (2026-12-28) — commit `752b538`
 
 **Objective:** a reliable incremental ETL pipeline: watermark, last successful load timestamp, detection of new and updated records, UPSERT strategy, duplicate prevention, incremental load audit. The gap analysis (2026-12-28, approved) found the watermark, new and changed record detection, the UPSERT strategy and duplicate prevention already complete in Phases 4–5. Two items were partial: the last successful load timestamp (the stored completion time was the start of the load transaction) and the incremental load audit (spread over four tables). Phase 7 adds only the approved scope P7-01 … P7-05. The Phase 4–6 behaviour is unchanged, no production data was touched, and nothing has been committed or pushed.
 
@@ -734,3 +866,10 @@ Updated: `README.md`, `PROJECT_PROGRESS.md`, `docs/architecture.md`, `docs/techn
 | 2026-12-28 | 7 | Phase 7 implemented (P7-01…P7-05): audit timestamps via `clock_timestamp()`, view `audit.v_incremental_load_audit`, tests T1–T7 (27 new tests, 713 total), docs. Cloud-verified (713/713 ×2); local pending; not committed |
 | 2026-12-28 | 7 | Read-only audit of the view's watermark reconstruction: no defect (running max = `GREATEST` advance). Added the regression test `test_view_watermark_matches_the_real_watermark_after_every_attempt` (714 total) and clarified that `is_current_watermark_load` is the current watermark pointer. Cloud-verified (714/714 ×2); local pending; not committed |
 | 2026-12-28 | 7 | **Phase 7 locally verified** (your report): test and main database `init_db` and `verify_schema` PASSED; 713 full-suite tests passed plus the new regression test separately (1 passed); ruff PASSED; `git diff --check` clean (LF/CRLF warnings only); H01–H09 PASS with every baseline figure matching. Not committed |
+| 2026-12-29 | 8 | Phase 8 audit and plan approved (P8-01…P8-10, D1–D8). Steps 1–4 implemented one at a time: quality tables and `verify_quality`, H10, H11, H12; each cloud-verified and then locally verified by you (773, 797, 821, 841 tests) |
+| 2026-12-29 | 8 | Steps 5–6: H13 and the H14 check (SHA-256 `sha256-v1`); cloud 879/879 ×2; locally verified by you (879 passed, production 14 checks passed) |
+| 2026-12-30 | 8 | Steps 7–12: `--record`, `accept_quality_baseline`, `audit.v_quality_check_history`, catalogue H01–H14, dedicated L06 test, workflow tests, docs. Cloud-verified (913/913 ×2); local pending; no production baseline accepted; not committed |
+| 2026-12-30 | 8 | **Phase 8 locally verified** (your report): full suite 913 passed; production reconciliation 14 checks passed. Not committed |
+| 2026-12-30 | 9 | Phase 9 Step 1: read-only performance audit (no project change) |
+| 2026-12-30 | 9 | Phase 9 implemented in one round: statistics refresh in extraction and load, inlinable parse functions, reconciliation JIT off and H10/H12/H13 rewrites, 19 new tests (932 total), docs. Cloud-verified (932/932 ×2); before/after content identical; local pending; not committed |
+| 2026-12-30 | 9 | **Phase 9 locally verified** (your report, Windows 11, PostgreSQL 17): test and main `init_db`/`verify_schema` PASSED; 932 passed ×2; ruff passed; `git diff --check` clean; production reconciliation `--expect-baseline` 14/14 PASS, H14 `no_trusted_baseline`. No local benchmark; production H14 baseline acceptance pending. Not committed |

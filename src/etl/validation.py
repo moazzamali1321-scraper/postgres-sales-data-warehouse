@@ -21,6 +21,25 @@ from src.etl.source_spec import CHECKS, ROW_RULES
 TRANSFORM_DIR = PROJECT_ROOT / "sql" / "transform"
 QUALITY_DIR = PROJECT_ROOT / "sql" / "quality"
 
+# Phase 9 (Step 1): the tables an extraction writes. Their statistics are
+# refreshed inside the extraction transaction, after the transforms and before
+# the rule results and the B/W/I checks, so the planner sees the new batch.
+# Without it a new batch_id is estimated at about one row and checks such as
+# I01, B04 and I03 fall back to nested loops (50-66 s instead of about 4 s for
+# a full re-extraction, Phase 9 audit). SKIP_LOCKED: never wait for another
+# session's ANALYZE (e.g. a concurrent extraction of another source); the
+# refresh is then skipped for that table and the statistics stay as they were.
+# Only the key columns the checks filter and join on are analysed (the row
+# count and the batch_id distribution are what the plans need): about 0.13 s at
+# 120,000 staged rows, against 1.6 s for every column (raw_record is wide jsonb).
+STAGING_STATISTICS_COLUMNS: dict[str, tuple[str, ...]] = {
+    "staging.stg_sales_raw": ("batch_id", "source_record_no", "field_count"),
+    "staging.stg_sales_clean": ("batch_id", "source_record_no", "source_row_id"),
+    "audit.rejected_rows": ("batch_id", "source_record_no", "rule_code"),
+}
+REFRESH_STAGING_STATISTICS = "ANALYZE (SKIP_LOCKED) " + ", ".join(
+    f"{table} ({', '.join(columns)})" for table, columns in STAGING_STATISTICS_COLUMNS.items())
+
 TRANSFORM_SCRIPTS: tuple[str, ...] = (
     "01_reject_field_count.sql",
     "02_reject_invalid_values.sql",
@@ -91,6 +110,15 @@ def run_transforms(conn: psycopg.Connection, batch_id: int) -> None:
             cur.execute(_sql(TRANSFORM_DIR / name), {"batch_id": batch_id})
     finally:
         cur.close()
+
+
+def refresh_statistics(conn: psycopg.Connection) -> None:
+    """ANALYZE the staging tables inside the caller's transaction (Phase 9, Step 1).
+
+    ANALYZE samples the rows this transaction has just written, its statistics
+    commit or roll back with the batch, and it reads no data the checks use.
+    """
+    conn.execute(REFRESH_STAGING_STATISTICS)
 
 
 def rule_results(conn: psycopg.Connection, batch_id: int) -> list[DQResult]:

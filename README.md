@@ -2,9 +2,9 @@
 
 A data engineering portfolio project that builds a **star-schema sales data warehouse** in PostgreSQL. It has a Python-orchestrated ETL pipeline, **incremental loading**, UPSERT-based deduplication, data quality checks, reconciliation and pytest coverage.
 
-> **Current status: Phase 7 (incremental data loading: change-detection tests, incremental-load audit view, corrected audit timestamps) is implemented, verified in the cloud (714/714 tests, twice) and verified locally on Windows by the project owner (713 full-suite tests plus the new regression test run separately, schema checks on the test and main databases, and H01–H09 on the main database with every baseline figure matching); nothing of Phase 7 is committed yet.** Phase 6 is complete (commit `3d73ed6`, locally verified as confirmed by the project owner: full test suite, schema verification and H01–H09 with every baseline figure matching). The main warehouse is populated: the production load on 2026-12-27 inserted 9,994 facts with all 10 load checks passing (`logs/load_warehouse.log`).
-> Available now: validated configuration and connection module; idempotent setup of the database, schemas, the **star schema** (5 dimensions + `fact_sales`), the **staging and audit tables** and the **load tables**; an **extraction command** that stages every raw CSV record with its decoded field values unchanged (JSONB arrays), applies 7 file checks, 13 row rules and 4 blocking reconciliation checks (including exact totals), and logs every batch; a **warehouse-load command** that moves successful batches into the star schema in strict order (Type 1 dimensions, fact UPSERT with lineage, watermark, 10 load checks, safe concurrency with extraction); a **read-only reconciliation command** that checks the whole warehouse against every loaded batch and, optionally, the raw-file baseline; a **unit-price view**; a read-only **incremental-load audit view** (one row per batch and load attempt, with watermark movement); verification commands; 714 pytest tests.
-> Phase 7 in the **cloud** (PostgreSQL 16.16): 714/714 tests, twice; the real file loaded as 14 incremental batches (2014–2016, then each month of 2017) reconciles with every baseline figure matching exactly. Phase 6 in the cloud: 684/684 tests, twice. Phase 5 in the cloud: 602/602 tests, twice.
+> **Current status: Phase 9 (performance optimization: planner statistics inside the extraction and load transactions, inlinable parse functions, JIT off and faster exact queries for reconciliation) is implemented, verified in the cloud (932/932 tests, twice) and verified locally on Windows by the project owner (PostgreSQL 17: 932 tests twice; production reconciliation 14 checks passed); nothing of Phases 8–9 is committed yet (latest commit `752b538`) and no trusted H14 baseline has been accepted on the production database.** Phase 8 (data quality and validation, H01–H14, recorded quality runs and audited baseline acceptance) is implemented, cloud verified and verified locally on Windows by the project owner (913 tests; production reconciliation 14 checks passed). Phase 7 (incremental data loading) is committed, cloud verified and locally verified. Phase 6 is complete (commit `3d73ed6`, locally verified as confirmed by the project owner: full test suite, schema verification and H01–H09 with every baseline figure matching). The main warehouse is populated: the production load on 2026-12-27 inserted 9,994 facts with all 10 load checks passing (`logs/load_warehouse.log`).
+> Available now: validated configuration and connection module; idempotent setup of the database, schemas, the **star schema** (5 dimensions + `fact_sales`), the **staging and audit tables** and the **load tables**; an **extraction command** that stages every raw CSV record with its decoded field values unchanged (JSONB arrays), applies 7 file checks, 13 row rules and 4 blocking reconciliation checks (including exact totals), and logs every batch; a **warehouse-load command** that moves successful batches into the star schema in strict order (Type 1 dimensions, fact UPSERT with lineage, watermark, 10 load checks, safe concurrency with extraction); a **read-only reconciliation command** that checks the whole warehouse against every loaded batch and, optionally, the raw-file baseline; a **unit-price view**; a read-only **incremental-load audit view** (one row per batch and load attempt, with watermark movement); a quality history with recorded runs and audited baseline acceptance (Phase 8); verification commands; 932 pytest tests.
+> Phase 9 in the **cloud** (PostgreSQL 16.16): 932/932 tests, twice; Phase 8: 913/913 tests, twice. Phase 7 in the **cloud**: 714/714 tests, twice; the real file loaded as 14 incremental batches (2014–2016, then each month of 2017) reconciles with every baseline figure matching exactly. Phase 6 in the cloud: 684/684 tests, twice. Phase 5 in the cloud: 602/602 tests, twice.
 > Verified (earlier phases): Phases 2 and 3 in the **cloud** and on **local Windows 11** (PostgreSQL 17.12 in Docker, reported by the project owner; Phase 3 at commit `97dc117`). Phase 4 in the **cloud** (PostgreSQL 16.16: 373/373 tests ×2 before the audit fixes, 389/389 after them) and on **local Windows 11** (PostgreSQL 17.12, reported by the project owner: database setup and schema verification passed on the test and main databases, real CSV extraction succeeded with 9,994 valid and 0 rejected records, identical re-run skipped). After the approved audit fixes, the full suite also passed locally: **389/389** on `sales_warehouse_test` (Python 3.13.5), with `init_db --test` and `verify_schema --test` passing.
 
 ---
@@ -86,6 +86,20 @@ Implemented (Phase 7, incremental data loading):
 - View `audit.v_incremental_load_audit`: one row per batch and load attempt with counts, check codes, errors and the watermark before and after (read-only, derived from the existing tables)
 - Load completion, check and watermark timestamps now record the actual time (`clock_timestamp()`), so `started_at ≤ watermark.updated_at ≤ finished_at`; fact and dimension timestamps are unchanged. Deletions in the source are not detected (a batch is not a full snapshot)
 
+Implemented (Phase 8, data quality and validation):
+
+- Reconciliation extended to **H01–H14**: staging evidence of every loaded batch (H10), watermark consistency (H11), Type 1 dimension attributes with a concurrency window (H12), dimension member provenance (H13) and unexpected warehouse changes (H14) against a trusted **SHA-256 fingerprint** (`sha256-v1`, PostgreSQL built-in `sha256()` over canonical jsonb rows; `batch_id` and timestamps excluded); catalogue in [docs/etl_strategy.md](docs/etl_strategy.md) §9.4
+- `reconcile_warehouse --record`: records every completed run (passed or failed) in the insert-only `audit.quality_run`, and an automatic baseline only for a passed run with a new state; exit 6 when a passed run could not be recorded
+- `accept_quality_baseline --run-id N --reason "..."`: the only way to trust a failed H14 result (latest run, H14 its only failure, audited reason and user); open detections stay open across loads until then
+- View `audit.v_quality_check_history`: one row per recorded run and check, with baselines, acceptances and open or resolved detections
+
+Implemented (Phase 9, performance optimization; results identical, only faster):
+
+- Planner statistics refreshed inside the extraction and load transactions (`ANALYZE (SKIP_LOCKED)` of the written key columns, never waiting for a lock): repeated extraction of the full file about 52–72 s → about 2–3 s in the cloud
+- Parse functions no longer `STRICT`, so PostgreSQL inlines them (about 4× faster parsing, identical results on every source value)
+- Reconciliation: `SET LOCAL jit = off` inside its read-only transaction only, and exact rewrites of H10 (one keyed `FULL JOIN` instead of two `EXCEPT`s), H12 and H13 (hashed lookups): full reconciliation at 12 batches 10.3 s → 4.9 s, and no 15-second outlier right after a load
+- No index, dependency or server setting added; benchmarks (cloud PostgreSQL 16.16 only) and limitations in [docs/etl_strategy.md](docs/etl_strategy.md) §14
+
 Still planned: a production tool that splits the history into batch files; file archiving; the analytics queries.
 
 Details: [docs/etl_strategy.md](docs/etl_strategy.md)
@@ -122,14 +136,16 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 
 Copy-Item .env.example .env        # then edit .env with your connection details
-python -m src.database.init_db     # database + schemas + star schema + staging/audit/load (safe to re-run)
+python -m src.database.init_db     # database + schemas + star schema + staging/audit/load/quality (safe to re-run)
 python -m src.database.check_connection
-python -m src.database.verify_schema  # star schema, view, ETL and load objects match the spec
+python -m src.database.verify_schema  # star schema, views, ETL, load and quality objects match the spec
 python -m src.etl.extract_stage    # stage data\raw\superstore_raw.csv (re-run = SKIPPED)
 python -m src.etl.load_warehouse --list   # read-only: batches, loads and the watermark
 # Back up the database first (see docs/environment_setup.md), then:
 python -m src.etl.load_warehouse   # load all pending successful batches (re-run = nothing to load)
 python -m src.etl.reconcile_warehouse --expect-baseline  # read-only full-history check (exit 0 = all PASS)
+python -m src.etl.reconcile_warehouse --record           # same checks, then record the run (audit.quality_run)
+python -m src.etl.accept_quality_baseline --run-id N --reason "..."  # only after reviewing a failed H14 run
 pytest -m "not integration"        # unit tests; see the setup guide for integration tests
 ```
 

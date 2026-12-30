@@ -208,6 +208,32 @@ def test_l04_unknown_keys_block_and_roll_back(load_env, monkeypatch):
     assert env.load().status == "LOADED"  # the batch stays loadable after a failed load
 
 
+def test_l06_value_mismatch_alone_blocks_and_rolls_back(load_env, monkeypatch):
+    """Phase 8 (P8-09): a defect only L06 can see. After the real fact UPSERT,
+    one fact's quantity differs from its clean row inside the work transaction;
+    every other blocking check holds, L06 fails, and nothing is committed."""
+    env = load_env
+    batch = success_batch(env, valid_rows(3))
+    real = warehouse_loader.upsert_facts
+
+    def corrupt_one_fact(conn, batch_id):
+        rowcount = real(conn, batch_id)
+        conn.execute("UPDATE warehouse.fact_sales SET quantity = quantity + 1 WHERE source_row_id = 2")
+        return rowcount  # L05 row accounting still holds
+
+    monkeypatch.setattr(warehouse_loader, "upsert_facts", corrupt_one_fact)
+    results = assert_failed_load(env, env.load(), 3, {"L06"})
+    status, affected, details = results["L06"]
+    assert affected == 3  # one row only in the batch, one only in the warehouse, the quantity total
+    assert (details["rows_only_in_batch"], details["rows_only_in_warehouse"], details["example_row_ids"]) == \
+        (1, 1, [2])
+    assert details["warehouse_totals"]["quantity"] == details["batch_totals"]["quantity"] + 1
+    assert len(results) == 10  # every pre- and post-load check ran
+    assert_nothing_written(env, batch)  # the work transaction was rolled back
+    monkeypatch.setattr(warehouse_loader, "upsert_facts", real)
+    assert env.load().status == "LOADED"  # the batch stays loadable
+
+
 def test_l05_dimension_write_mismatch_blocks(load_env, monkeypatch):
     env = load_env
     batch = success_batch(env, valid_rows(2))

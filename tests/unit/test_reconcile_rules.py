@@ -38,9 +38,12 @@ def scope(text: str) -> str:
 
 
 def test_registry_matches_folder():
-    assert list(rw.RECONCILE_CHECKS) == [f"H{i:02d}" for i in range(1, 10)]
+    assert list(rw.RECONCILE_CHECKS) == [f"H{i:02d}" for i in range(1, 15)]  # Phase 8 adds H10-H14
     assert {p.name for p in rw.RECONCILE_DIR.glob("*.sql")} == {c.script for c in rw.RECONCILE_CHECKS.values()}
-    assert rw.CORE_CHECKS + (rw.BASELINE_CHECK,) == tuple(rw.RECONCILE_CHECKS)
+    # run order: H01-H08 unchanged, then the Phase 8 checks, H09 last and only with --expect-baseline
+    assert rw.CORE_CHECKS[:8] == tuple(f"H{i:02d}" for i in range(1, 9))
+    assert rw.CORE_CHECKS[8:] == ("H10", "H11", "H12", "H13", "H14") and rw.BASELINE_CHECK == "H09"
+    assert set(rw.CORE_CHECKS + (rw.BASELINE_CHECK,)) == set(rw.RECONCILE_CHECKS)
     assert {c.severity for code, c in rw.RECONCILE_CHECKS.items() if code != "H08"} == {"BLOCKING"}
     assert rw.RECONCILE_CHECKS["H08"].severity == "INFO"
 
@@ -114,7 +117,12 @@ class FakeConn:
 
     def execute(self, query, params=None):
         self.calls.append((query, params, self.isolation_level, self.read_only))
-        row = (self.xid_unassigned,) if "pg_current_xact_id_if_assigned" in query else (self.affected, {"x": 1})
+        if "pg_current_xact_id_if_assigned" in query:
+            row = (self.xid_unassigned,)
+        elif "pg_current_snapshot" in query:  # Phase 8 snapshot evidence
+            row = ("2026-12-30 10:00:00+00", "2026-12-30 10:00:01+00", "100:100:")
+        else:
+            row = (self.affected, {"x": 1})
         return type("Cur", (), {"fetchone": lambda _self: row})()
 
     def rollback(self):
@@ -151,7 +159,8 @@ def test_run_uses_one_read_only_repeatable_read_transaction_and_rolls_back(fake)
     assert conn.rolled_back and conn.closed and not conn.committed
     assert [r.code for r in report.results] == list(rw.CORE_CHECKS)
     assert report.wrote_nothing and report.exit_code == 0
-    assert conn.calls[0][1] == {"source_name": "s"}  # only the parameters a script uses
+    assert conn.calls[0][:2] == ("SET LOCAL jit = off", None)  # Phase 9: first, inside the snapshot transaction
+    assert conn.calls[1][1] == {"source_name": "s"}  # only the parameters a script uses
 
 
 def test_baseline_check_runs_only_when_requested(fake):
@@ -242,3 +251,76 @@ def test_cli_missing_settings_exit_1(tmp_path, monkeypatch):
 def test_cli_rejects_unknown_arguments():
     with pytest.raises(SystemExit):
         main(["--batch-id", "1"])
+
+
+# ---------------------------------------------------------------------------
+# Phase 8 (Step 7): --record exit codes (decision D1) and the init_db hint (D6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def recorder(monkeypatch):
+    calls: list = []
+
+    def set_outcome(outcome=None, error=None):
+        def fake_record(config, report):
+            calls.append(report)
+            if error is not None:
+                raise error
+            return outcome
+
+        monkeypatch.setattr(rw, "record_run", fake_record)
+
+    set_outcome.calls = calls
+    return set_outcome
+
+
+def test_without_record_nothing_is_recorded(cli, recorder):
+    from src.etl.quality_runs import RecordOutcome
+
+    recorder(RecordOutcome(1, 2, "automatic baseline added"))
+    assert cli() == 0 and recorder.calls == []
+
+
+def test_record_keeps_the_reconciliation_exit_code(cli, recorder, tmp_path):
+    from src.etl.quality_runs import RecordOutcome
+
+    recorder(RecordOutcome(7, 3, "automatic baseline added"))
+    assert cli("--record") == 0 and len(recorder.calls) == 1
+    recorder(RecordOutcome(8, None, "the run did not pass, so it cannot become a baseline"))
+    failed = ReconcileReport([ReconcileResult("H04", 1)], "superstore", True)
+    assert cli("--record", report=failed) == 3
+    log = (tmp_path / "r.log").read_text(encoding="utf-8")
+    assert "Quality run 7 recorded; automatic baseline 3 added" in log
+    assert "Quality run 8 recorded; no new baseline (the run did not pass" in log
+
+
+@pytest.mark.parametrize(("report", "code"), [
+    (ReconcileReport([ReconcileResult("H01", 0)], "superstore", True), 6),  # passed, not recorded
+    (ReconcileReport([ReconcileResult("H04", 2)], "superstore", True), 3),  # failed stays failed
+])
+def test_record_failure_exit_codes(cli, recorder, tmp_path, report, code):
+    recorder(error=psycopg.errors.LockNotAvailable("busy"))
+    assert cli("--record", report=report) == code
+    assert "Quality run NOT recorded: LockNotAvailable: busy" in (tmp_path / "r.log").read_text(encoding="utf-8")
+    assert rw.EXIT_NOT_RECORDED == 6
+
+
+def test_missing_quality_tables_exit_4_with_the_init_db_hint(cli, tmp_path):
+    assert cli(error=psycopg.errors.UndefinedTable('relation "audit.quality_baseline" does not exist')) == 4
+    assert "run python -m src.database.init_db first" in (tmp_path / "r.log").read_text(encoding="utf-8")
+
+
+def test_snapshot_evidence_is_taken_inside_the_snapshot(fake):
+    conns = fake()
+    report = rw.run_reconciliation(object(), source_name="s", expect_baseline=True)
+    [conn] = conns
+    queries = [c[0] for c in conn.calls]
+    evidence = next(i for i, q in enumerate(queries) if "pg_current_snapshot" in q)
+    proof = next(i for i, q in enumerate(queries) if "pg_current_xact_id_if_assigned" in q)
+    assert evidence == len(rw.CORE_CHECKS) + 2 and proof == evidence + 1  # JIT off, checks, evidence, proof
+    assert conn.calls[evidence][2:] == (psycopg.IsolationLevel.REPEATABLE_READ, True)  # inside the snapshot
+    assert "now(), clock_timestamp(), pg_current_snapshot()::text" in queries[evidence]
+    assert (report.expect_baseline, report.db_snapshot) == (True, "100:100:")
+    assert report.snapshot_started_at and report.checks_finished_at
+    assert conn.rolled_back and not conn.committed

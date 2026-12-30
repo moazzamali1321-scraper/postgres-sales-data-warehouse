@@ -286,30 +286,119 @@ DQ-C01–C07 and DQ-C09 are covered by the extraction checks (§9.1). DQ-C13 (PK
 
 Full-history reconciliation (after all batches are loaded) must match the raw-file baseline in [business_requirements.md](business_requirements.md) §4; implemented in Phase 6 (§9.3).
 
-### 9.3 Full-history reconciliation (implemented in Phase 6)
+### 9.3 Full-history reconciliation (implemented in Phase 6, extended in Phase 8)
 
-`python -m src.etl.reconcile_warehouse [--test] [--expect-baseline]` checks the **current** warehouse against **all** successfully loaded batches of the source, across UPSERT history. It is strictly read-only: one `REPEATABLE READ READ ONLY` transaction (one consistent snapshot; PostgreSQL rejects any write), always rolled back; no advisory lock, no `lock_timeout` change, nothing written to any table (no `audit` row, no `updated_at`). It finally confirms that the transaction was never assigned a transaction id (PostgreSQL assigns one only when something is written). It therefore runs safely while a load or an extraction holds its locks.
+`python -m src.etl.reconcile_warehouse [--test] [--expect-baseline] [--record]` checks the **current** warehouse against **all** successfully loaded batches of the source, across UPSERT history. The checks themselves are strictly read-only: one `REPEATABLE READ READ ONLY` transaction (one consistent snapshot; PostgreSQL rejects any write), always rolled back; no advisory lock, no `lock_timeout` change, nothing written to any table (no `audit` row, no `updated_at`). It finally confirms that the transaction was never assigned a transaction id (PostgreSQL assigns one only when something is written). It therefore runs safely while a load or an extraction holds its locks. Only the opt-in `--record` (Phase 8, §9.5) writes, after the snapshot has ended, on a separate connection.
 
-**Scope** (identical in every script, `sql/reconcile/h01`–`h09`):
+**Scope** (identical in every script, `sql/reconcile/h01`–`h14`):
 - *loaded batches* = batches of the source with at least one `SUCCESS` load (normal or reprocess);
 - *eligible Row IDs* = the **distinct** Row IDs of those batches' clean rows, so an earlier version of a Row ID is history, never a missing fact;
 - *facts in scope* = facts whose `batch_id` belongs to the source, or is NULL.
 
-| Code | Severity | Rule |
+Run order: H01–H08, then the Phase 8 checks H10–H14, then H09 (only with `--expect-baseline`). Every check is listed in the catalogue (§9.4). Each result is logged with its details (counts and up to 10 examples) to the console and `logs/reconcile_warehouse.log`.
+
+**Exit codes:** **0** all checks passed; **1** configuration error; **2** cannot connect; **3** a check failed (or a write was detected), also when the run could then not be recorded; **4** unexpected error (for example the load or quality tables are missing: run `init_db`); **6** all checks passed but `--record` could not record the run ("Quality run NOT recorded" in the log).
+
+**Results on the real Sample Superstore file (cloud):** the full-file load followed by a forced replay batch and a reprocess: all nine checks `PASS` with `--expect-baseline`; every baseline metric matches exactly; no transaction id assigned. Phase 8 (cloud): the same history passes all 14 checks with `--expect-baseline`; H14 reports `no_trusted_baseline` until a run is recorded.
+
+### 9.4 Quality check catalogue: H01–H14 (Phase 8, P8-08)
+
+All checks return one row (`affected_count`, JSON `details`). `BLOCKING` fails the run when `affected_count > 0`; `INFO` never fails. The scope terms are those of §9.3. "Shared" means the object has no source column (the dimensions, and the warehouse as a whole), so every source's run looks at it.
+
+| Code | Severity | Purpose | Scope and data inspected | Passes when | Known limitations |
+|---|---|---|---|---|---|
+| H01 | Blocking | Missing facts | Eligible Row IDs vs facts in scope | Every eligible Row ID has a fact | Deletions in the source are not modelled (a batch is not a full snapshot) |
+| H02 | Blocking | Extra facts | Facts in scope vs eligible Row IDs | No fact for a Row ID that no loaded batch delivered | Facts of other sources are out of scope |
+| H03 | Blocking | Lineage | Each fact's `batch_id` vs the loaded batches and their clean rows | Every `batch_id` is a loaded batch of the source that contains the Row ID (`no_batch`, `batch_not_loaded`, `row_not_in_batch`) | – |
+| H04 | Blocking | Fact values | Each fact vs the clean row of **its recorded batch**: order ID, both date keys, business keys read back through the dimensions, quantity, sales, discount, profit | All values equal (counts per column) | – |
+| H05 | Blocking | Latest version | Later loaded batches holding the same Row ID | No later batch holds different values (a later identical row is a no-op, §6) | – |
+| H06 | Blocking | Dimension and date references | Fact keys vs the dimensions and `dim_date` | No Unknown (−1), dangling dimension key or date key outside `dim_date` | Defence in depth: the foreign keys already prevent dangling keys |
+| H07 | Blocking | Measure identities | Every fact in scope | `gross = ROUND(sales/(1−discount),4)`, `gross − discount_amount = sales`, `sales − cost = profit` | – |
+| H08 | Info | Totals | Facts in scope | Always (facts, orders, sales, profit, quantity, gross, discount, cost, average order value, scope counts) | Information only |
+| H09 | Blocking, only with `--expect-baseline` | Raw-file baseline | Totals of the facts in scope | Totals equal [business_requirements.md](business_requirements.md) §4 exactly | Use only when the warehouse holds exactly the full raw file |
+| H10 | Blocking | Staging evidence | Every loaded batch of the source: `batch_log` status and counts, raw rows and record numbers, clean rows, rejected records; clean rows rebuilt from raw staging (`v_stg_sales_raw_fields`, the projection of `sql/transform/04`) minus rejected records, compared in both directions (`validated_at` excluded) | Each loaded batch is `SUCCESS`, its counts agree (`status`, `rows_read`, `raw_rows`, `record_numbers`, `clean_rows`, `rejected_records`, `outcome_partition`, `valid_and_rejected`) and its clean rows equal the rebuild | A consistent rewrite of raw, clean and rejected rows and the `batch_log` counts together is not detected (H14 then is, against a trusted baseline) |
+| H11 | Blocking | Watermark consistency | The source's `SUCCESS` loads in `load_log`, its `watermark` row and the clean order dates; independent of `audit.v_incremental_load_audit` | W1 row present when loads succeeded; W2 no row or an all-NULL row when none did; W3 batch = latest normal load's batch; W4 `last_load_id` = latest `SUCCESS` load; W5 `last_order_date` = latest clean order date of normally loaded batches; W6 normal loads have strictly rising batch IDs; W7 every reprocess targets the latest normal batch before it; W8 the batch of `last_load_id` = the watermark batch | W8 never fails alone (a wrong pointer also breaks W3, W4 or W7). Forged load rows can be made consistent |
+| H12 | Blocking | Dimension attributes (Type 1) | Customer, product and location members delivered by the source's loaded batches (shared dimensions); the winner per batch exactly as `sql/load/04`–`06` (`DISTINCT ON` key, `ORDER BY order_date DESC, source_record_no DESC`); every `SUCCESS` load of any source | Stored attributes equal the winner of the last delivering load by `load_id`, or of an overlapping load of **another** source (window `[started_at, max(finished_at, latest check time)]` widened by a fixed 2-second margin; open-ended when `finished_at < started_at`, rows from before P7-01) | Exact for single-source loads and sequential multi-source loads. For concurrent loads of different sources the window reduces false failures, but the margin is not a mathematically guaranteed bound: accuracy depends on it covering the gap between the recorded load end and the commit. A hand edit back to an overlapping candidate's value is not detected. The Unknown member is skipped |
+| H13 | Blocking | Dimension member provenance | Every customer, product and location member except the Unknown member (shared dimensions), by the loader's natural keys; clean rows of every batch with a `SUCCESS` load of **any** source; fact references | Every member's natural key occurs in such a batch. Unused members (supported but referenced by no fact, e.g. after a Row ID moved to another member) are reported in `details` only | Ship modes are not checked. An unsupported member fails every source's run. Attribute values are H12's |
+| H14 | Blocking | Unexpected warehouse changes | SHA-256 fingerprint `sha256-v1` of the whole warehouse (shared) vs the source's latest trusted baseline (`audit.quality_baseline`); recorded runs (`audit.quality_run`); the global `SUCCESS` load count | See the outcomes below | See §9.8 |
+
+**H14 fingerprint `sha256-v1`.** One line per row = `jsonb_build_array(…)::text` (canonical jsonb text); lines sorted `COLLATE "C"`, joined with a newline, encoded UTF-8; table digest = hex `sha256()` (PostgreSQL built-in; of `''` for an empty table). Overall fingerprint = hex sha256 of `jsonb_build_object('version','sha256-v1','tables',<digests>)::text`. Digests: `fact_sales` (Row ID, order ID, order and ship date, customer ID, product ID and name, country, state, city, postal code, ship mode, quantity, sales, discount, profit: business keys resolved through key lookup maps, so the plan does not depend on table statistics), `dim_customer`, `dim_product`, `dim_location`, `dim_ship_mode` (Unknown rows excluded), and the load-invariant `dim_date` and `unknown_members`. Excluded: surrogate keys, `batch_id` (decision D5), timestamps, generated measures.
+
+**H14 outcomes** (first match wins; *open detection* = a recorded run of the source whose H14 failed after the trusted baseline; *loads since* = more `SUCCESS` loads, all sources, than the baseline recorded):
+
+| Outcome | Status | When |
 |---|---|---|
-| H01 | Blocking | Missing facts: every eligible Row ID has a current fact |
-| H02 | Blocking | Extra facts: no fact for a Row ID that no loaded batch delivered |
-| H03 | Blocking | Lineage: each fact's `batch_id` is a loaded batch of the source that contains its Row ID (`no_batch`, `batch_not_loaded`, `row_not_in_batch`) |
-| H04 | Blocking | Values: each fact equals the clean row of **its recorded batch**: order ID, both date keys, business keys read back through the dimensions, quantity, sales, discount, profit (counts per column) |
-| H05 | Blocking | Latest version: no loaded batch **after** the fact's batch holds different values for the Row ID (a later identical row is a no-op, so the fact keeps its earlier batch, as in §6) |
-| H06 | Blocking | References: no Unknown (−1) or dangling dimension key and no date key outside `dim_date` (the foreign keys already prevent dangling keys; this is defence in depth) |
-| H07 | Blocking | Identities: `gross = ROUND(sales/(1−discount),4)`, `gross − discount_amount = sales`, `sales − cost = profit` |
-| H08 | Info | Totals: facts, orders, sales, profit, quantity, gross, discount, cost, average order value, scope counts |
-| H09 | Blocking, only with `--expect-baseline` | The totals equal the exact raw-file baseline ([business_requirements.md](business_requirements.md) §4); use it only when the warehouse holds exactly the full raw file |
+| `no_trusted_baseline` | PASS | The source has no baseline yet |
+| `version_changed` | PASS | The baseline uses another fingerprint version |
+| `invariant_changed` | FAIL | The `dim_date` or `unknown_members` digest differs (even after loads) |
+| `unresolved_detection` | FAIL | An open detection exists and loads happened since the baseline |
+| `unchanged` | PASS | No loads since and the fingerprint is equal |
+| `changed_since_trusted_baseline` | FAIL | No loads since and the fingerprint differs (`changed_tables` lists the digests) |
+| `loads_since_baseline` | PASS | Loads happened since and no detection is open |
 
-Each result is logged with its details (counts and up to 10 example Row IDs) to the console and `logs/reconcile_warehouse.log`. Exit codes: **0** all checks passed; **1** configuration error; **2** cannot connect; **3** a check failed (or a write was detected); **4** unexpected error (for example the load tables are missing: run `init_db`).
+### 9.5 Recording quality runs (`--record`, Phase 8 P8-05)
 
-**Results on the real Sample Superstore file (cloud):** the full-file load followed by a forced replay batch and a reprocess: all nine checks `PASS` with `--expect-baseline`; every baseline metric matches exactly; no transaction id assigned.
+Without `--record`, reconciliation writes nothing. With it, after the read-only snapshot has been rolled back, one transaction on a separate connection:
+
+1. sets `lock_timeout = 5s` and `statement_timeout = 30s`, and takes `LOCK audit.quality_baseline IN SHARE ROW EXCLUSIVE MODE` (writers run one at a time);
+2. inserts one `audit.quality_run` row for the completed run, passed (exit 0) or failed (exit 3): snapshot start (`now()` inside the snapshot), check end time, `pg_current_snapshot()`, the full `results` JSON per check, the H14 fingerprint, digests, outcome and compared baseline, the global `SUCCESS` load count and highest load ID (the CHECK constraints keep columns and JSON equal);
+3. for a **passed** run only, inserts an `automatic` baseline when the run's state, **fingerprint version + fingerprint + `SUCCESS` load count**, differs from the source's latest baseline and no baseline is as recent as the run. The load count is part of the state, so a load that changes nothing (e.g. a reprocess) still moves the baseline and later hand edits are compared again.
+
+A failed run never creates a baseline (the composite foreign key and `ck_quality_baseline_kind_run` enforce it). Runs that end with an error (exit 1, 2, 4) are not recorded. If recording fails (lock timeout, lost connection, missing table), nothing is half-written, the log says **"Quality run NOT recorded"**, and the exit code is **6** for a passed run or stays **3** for a failed one.
+
+### 9.6 Baseline acceptance (`accept_quality_baseline`, Phase 8 Step 8)
+
+A failed H14 result is never trusted automatically. After reviewing the change, a person accepts it explicitly:
+
+```powershell
+python -m src.etl.reconcile_warehouse --record          # exit 3: H14 FAIL recorded as run N
+python -m src.etl.accept_quality_baseline --run-id N --reason "Ticket 17: Same Day ship mode added on purpose" --accepted-by "Umar"
+python -m src.etl.reconcile_warehouse --record          # exit 0: H14 unchanged (compared with the acceptance)
+```
+
+The command inserts one `accepted` row in `audit.quality_baseline` with the reason, `--accepted-by` (default: the operating-system user), the database user (`current_user`) and the time, copied from the run by `INSERT … SELECT`. It refuses (exit 3, nothing written) unless the run exists, belongs to the source, is the **latest** recorded run of the source, failed H14 while **every other blocking check passed**, was verified read-only, and is not accepted already. Locking: `lock_timeout = 5s`, `statement_timeout = 30s`, then `LOCK audit.quality_baseline IN SHARE ROW EXCLUSIVE MODE` and `LOCK audit.quality_run IN SHARE MODE` (no run can be recorded while it decides; same lock order as `--record`, so no deadlock; two acceptances of one run accept it once).
+
+Exit codes: **0** accepted; **1** configuration or argument error (missing `--run-id`, empty `--reason`); **2** cannot connect; **3** refused; **4** unexpected error (tables missing: run `init_db`; lock busy: retry).
+
+The open detection is resolved by the acceptance; later runs compare with the accepted fingerprint. Both tables are insert-only: no project code updates or removes their rows (enforced by a unit test; only the guarded test cleanup removes rows of test sources).
+
+### 9.7 Quality history: `audit.v_quality_check_history` (Phase 8 P8-07)
+
+Read-only view (`sql/ddl/quality/03`), **one row per recorded run and check** (H01–H14, H09 only for `--expect-baseline` runs), derived from `audit.quality_run` and `audit.quality_baseline` only; load history stays in `audit.v_incremental_load_audit` (§7.3). Columns are listed in [data_model.md](data_model.md) §8.10. `h14_detection` is NULL when H14 passed, `open` for a failed H14 until a baseline of the source is effective at or after the run's snapshot, then `resolved` (`resolved_by_baseline_id`): the same rule as H14's open detections.
+
+```sql
+-- failed checks of failed runs, newest first
+SELECT run_id, source_name, check_code, affected_count, details
+FROM audit.v_quality_check_history
+WHERE NOT run_passed AND check_status = 'FAIL'
+ORDER BY run_id DESC, check_code;
+
+-- every H14 detection and how it was resolved
+SELECT run_id, snapshot_started_at, h14_outcome, h14_detection, resolved_by_baseline_id, acceptance_reason
+FROM audit.v_quality_check_history
+WHERE check_code = 'H14' AND h14_status = 'FAIL'
+ORDER BY run_id;
+```
+
+### 9.8 Phase 8 limitations
+
+- **H14:** a change followed by a load before any recorded detection is not detected; a change made and reverted between runs is not detected; forged audit rows (e.g. a fake `SUCCESS` load) are outside the guarantee (H11 reports such forgeries). "Loads since" compares counts, so fewer loads than the baseline are treated as no loads. A baseline with another fingerprint version passes (`version_changed`) and the next passed `--record` run trusts the new version automatically.
+- **Acceptance** only accepts the latest recorded run, and only when H14 is its sole failure. A change that was reverted before the next recorded run passes as `unchanged`, but its detection stays open: after the next load the run fails with `unresolved_detection` and can then be accepted.
+- **H12:** the concurrency window is approximate for concurrent loads of different sources (§9.4). **H13:** ship modes are not checked.
+- **Insert-only** is enforced by project code, constraints and tests, not by triggers or privileges (decision D8: no triggers); the database owner can still change the rows.
+- **Locks:** a busy writer waits at most 5 s; then `--record` exits 6 (or 3) and acceptance exits 4. Retry.
+
+### 9.9 Verification (Phase 8)
+
+```powershell
+python -m src.database.init_db --test ; python -m src.database.verify_schema --test   # "Quality objects PASSED: ... 1 view(s)"
+pytest tests/unit/test_quality_rules.py tests/unit/test_reconcile_rules.py tests/integration/test_quality_validation.py tests/integration/test_quality_recording.py tests/integration/test_quality_runs.py tests/integration/test_quality_baseline.py
+pytest                                                   # full suite (integration tests use the *_test database only)
+python -m src.etl.reconcile_warehouse --test             # read-only; 13 checks
+python -m src.etl.reconcile_warehouse --expect-baseline  # read-only, main database; 14 checks
+```
+
+`--record` and `accept_quality_baseline` write audit rows: try them on the test database first (`--test`). On the main database, `--record` is the routine way to build the history; acceptance is a deliberate decision after a review.
 
 ---
 
@@ -322,7 +411,7 @@ Each result is logged with its details (counts and up to 10 example Row IDs) to 
 | Batch and load status | `batch_log` and `load_log` failures are written in a **separate** short transaction on the control connection, so a `FAILED` status survives the rollback. Only a `RUNNING` row is ever finalised |
 | Exceptions | Custom exception classes (e.g. `SchemaMismatchError`, `DataQualityError`) are caught at the pipeline level, logged with the batch ID, and re-raised so the exit code is non-zero |
 | Re-runs | A failed file stays in `incoming/`. After the cause is fixed, re-running processes it again safely, because nothing was committed |
-| Logging | Python `logging` with a format of timestamp, level, module and batch ID, written to the console and to a rotating file (`logs/extract_stage.log` for extraction, `logs/load_warehouse.log` for the load) |
+| Logging | Python `logging` with a format of timestamp, level, module and batch ID, written to the console and to a rotating file (`logs/extract_stage.log` for extraction, `logs/load_warehouse.log` for the load, `logs/reconcile_warehouse.log` and `logs/accept_quality_baseline.log` for Phase 6–8 reconciliation and acceptance) |
 | Log levels | INFO: batch start/end and counts · WARNING: DQ warnings, late rows · ERROR: failures with stack trace |
 | Secrets | Connection strings are never logged; the password is masked |
 | SQL safety | Parameterised queries for all values. Identifiers come only from code constants, never from file content |
@@ -360,3 +449,72 @@ These can be changed through `.env` without a code change:
 
 1. **Look-back window:** default 7 days (`ETL_LOOKBACK_DAYS`)
 2. **Reject threshold:** default 5% (`ETL_MAX_REJECT_PCT`)
+
+---
+
+## 14. Performance (Phase 9)
+
+Phase 9 changed **how fast** the pipeline runs, not **what** it computes. No quality rule, check outcome, fingerprint, lock order or table was changed, no index or dependency was added, and no PostgreSQL server setting is changed by the project.
+
+### 14.1 Optimizations
+
+| Step | Change | Files | Why it is safe |
+|---|---|---|---|
+| 1 | **Planner statistics inside the extraction transaction:** after the clean load and before the checks, one `ANALYZE (SKIP_LOCKED)` of the key columns of `staging.stg_sales_raw`, `staging.stg_sales_clean` and `audit.rejected_rows` (`validation.REFRESH_STAGING_STATISTICS`) | `src/etl/validation.py`, `src/etl/extract_stage.py` | `ANALYZE` reads rows and writes only statistics; inside the batch transaction it sees the batch's own uncommitted rows, so I01, B04 and I03 no longer plan a 10,000-row batch as 1 row (nested loops of 37–44 s). A failure still rolls back the whole batch (its statistics rows included) |
+| 2 | **Planner statistics inside the load transaction:** after the fact UPSERT and before L04–L10, one `ANALYZE (SKIP_LOCKED)` of `fact_sales` (key and lineage columns) and the four written dimensions (`warehouse_loader.REFRESH_WAREHOUSE_STATISTICS`) | `src/etl/warehouse_loader.py`, `src/etl/load_warehouse.py` | Chosen in-transaction instead of after commit: the post-load checks (L06 in particular) benefit, the statistics commit atomically with the load, and a reconciliation started right after the load already plans with them (before, H12 took 14.5 s and H06 about 1 s in that window). L06 and every other check run unchanged |
+| 3 | **Inlinable parse functions:** `STRICT` removed from `staging.try_parse_int`, `try_parse_decimal4`, `try_parse_mdy_date` | `sql/ddl/staging/02_v_stg_sales_raw_fields.sql`, `src/database/schema_spec.py`, `src/database/verify_schema.py` | A `STRICT` SQL function with a `CASE` body is never inlined. Each body returns NULL for NULL input anyway (the regular-expression test is NULL). Compared with the `STRICT` versions (all three functions, decimal scale included) on every distinct field value of the complete source file plus 42 edge cases (NULL, empty, whitespace, signs, precision limits, leap days, invalid dates): 0 differences; the transformed clean rows of the complete file are identical as well. `init_db` upgrades existing databases (`CREATE OR REPLACE`); `verify_schema` reports a function that is still `STRICT` |
+| 4A | **JIT off for reconciliation only:** `SET LOCAL jit = off` as the first statement of the read-only `REPEATABLE READ` snapshot transaction | `src/etl/reconcile_warehouse.py` | `SET LOCAL` ends with the transaction; the session, the server and `postgresql.conf` are untouched, and the transaction stays read-only (`pg_current_xact_id_if_assigned()` is still NULL) |
+| 4B | **H13:** each dimension's support is a distinct key set built once (`MATERIALIZED` CTEs) and matched with `IN` | `sql/reconcile/h13_dimension_provenance.sql` | Same rule (a member is supported by the clean rows of batches with a successful load of any source), hashed instead of per-member subplans over 110,000 rows |
+| 4C | **H12:** winner match, missing member and Unknown member found with hashed `IN` lookups instead of a join plus `GROUP BY` | `sql/reconcile/h12_dimension_attributes.sql` | Same Type 1 winners (latest order wins within a batch, last loaded batch wins), the same candidate loads and provenance, the same fixed 2-second window. The plan no longer depends on row estimates |
+| 4D | **H10:** the two `EXCEPT` passes became one `FULL JOIN` on the unique record key (`batch_id`, `source_record_no`) with a row-wise `IS NOT DISTINCT FROM` over all 23 columns | `sql/reconcile/h10_staging_evidence.sql` | Exact comparison, no hash or digest: both sides are unique on the key, and `IS NOT DISTINCT FROM` is the equality `EXCEPT` uses, so the same records are reported in both directions. Temporary file writes fell from 6,494 to 484 blocks |
+
+### 14.2 Benchmarks (cloud only)
+
+Measured by Claude in the **cloud** (PostgreSQL 16.16, default settings, Python 3.13.18) with one isolated harness on two scratch databases, run one after the other on 2026-12-30: "Phase 8 code" and "Phase 9 code" executed the same steps on the same file. These are **not** local PostgreSQL 17 results; times vary between runs, so the Phase 9 audit's earlier measurements of the Phase 8 code are shown for reference.
+
+| Measure | Phase 9 audit (Phase 8 code) | Phase 8 code | Phase 9 code |
+|---|---|---|---|
+| First extraction (9,994 rows) | 4.0 s | 4.24 s | **2.54 s** |
+| Repeated (forced) extraction of the same file | 50–66 s | 71.9 s (history: 51–66 s) | **2.71 s** (history: 1.9–2.0 s) |
+| Small incremental extraction (110 rows) | 0.13 s | 0.17 s | 0.13 s |
+| Identical re-run (`SKIPPED`) | – | 0.023 s | 0.026 s |
+| Full load (9,994 facts) | 1.07 s | 1.08 s | 1.01 s |
+| Small incremental load (110 rows) | 0.12 s | 0.15 s | 0.18 s (+ the statistics refresh, about 30–40 ms) |
+| Incremental load (forced replay, 9,994 rows, 100 changed) | 0.59 s | 0.62 s (history: 0.58–0.68 s) | **0.48 s** (history: 0.43–0.56 s) |
+| Reprocess | 0.56 s | 0.61 s | **0.44 s** |
+| Full reconciliation, 1 batch, right after the load | 1.8 s | 17.6 s (H12 14.5 s, stale statistics) | **0.78 s** |
+| Full reconciliation, 3 batches | 3.7 s | 3.95 s | **1.66 s** |
+| Full reconciliation, 12 batches (110,044 staged rows) | 10.0 s | 10.3 s | **4.9 s** |
+| H06 (12 batches) | 95 ms (1,066 ms with stale statistics) | 1,177 ms | **14 ms** |
+| H10 (12 batches) | 5.6 s | 5.34 s | **2.32 s** |
+| H12 (12 batches) | 1.0 s | 1.11 s | 1.11 s (stable; 14.5 s → 0.11 s right after a load) |
+| H13 (12 batches) | 1.54 s | 0.16 s | 0.15 s |
+| H14 (12 batches) | 1.39 s | 1.57 s | **0.76 s** |
+| Recording a run (`--record`, median of 20) | 19.5 ms | 21.1 ms | 19.4 ms |
+| `audit.v_quality_check_history` | 3.5 ms | 3.5 ms | 3.5 ms |
+| Database size (3 / 12 batches) | 92 MB at 12 | 27 / 91 MiB | 27 / 91 MiB |
+| Python peak (traced) / process RSS | 2 MiB / 45 MiB | 2.06 MiB / 45.5 MiB | 2.06 MiB / 45.3 MiB |
+
+The parse functions alone: four calls over 110,000 rows took 2.7–2.85 s with `STRICT` and 0.68–0.70 s inlined. Both databases ended with identical content (13 digests over clean and raw staging, rejections, batch and load logs, DQ results, watermark, every dimension and fact by business key, and the H14 fingerprints) and every reconciliation passed.
+
+### 14.3 Concurrency and limitations
+
+- **`SKIP_LOCKED` never waits.** `ANALYZE` takes a `SHARE UPDATE EXCLUSIVE` lock until the batch commits. That lock conflicts with itself, with autovacuum and manual `VACUUM`/`ANALYZE`, and with some `ALTER TABLE`/index builds. If another session holds it (for example a concurrent extraction of another source, or autovacuum), the refresh **skips** that table (PostgreSQL warning `skipping analyze of "…" --- lock not available`) and the batch continues: results are identical, only that batch's checks may plan with older statistics (as before Phase 9). Concurrent extractions and loads of different sources are therefore not serialised by the refresh (tested). A manual `VACUUM` or `ANALYZE` of those tables waits until the running batch commits.
+- **Rolled-back batch:** the statistics rows roll back with it, but `pg_class.reltuples`/`relpages` are updated in place by PostgreSQL, so the row estimate may count the rolled-back rows until the next `ANALYZE` or autovacuum. This affects plan choice only, never results.
+- **Sampled statistics:** `ANALYZE` samples rows, so plans (not results) can differ slightly between runs.
+- **Surrogate key numbering:** a dimension UPSERT inserts new members in the order its plan returns them, and no SQL has an `ORDER BY` for that. With fresh statistics the plan changed, so on a new database the Phase 9 code numbers new members in business-key order (for example `customer_key` 1 = `AA-10315`) where the Phase 8 code used another order. Every business attribute, every fact-to-member mapping, every check and the H14 fingerprint are identical (surrogate keys are excluded by design, decision D5 and §9.4); existing keys are never renumbered, because the UPSERT keeps the key of an existing member. Each code version numbered identically in repeated runs.
+- **Existing behaviour, unchanged:** concurrent loads of different sources that write the **same new dimension member** wait for each other at the dimension UPSERT (unique-index wait, Phase 5 design) and can reach the 30 s lock timeout if one load is held open. Phase 9 neither adds nor removes this.
+- **Remaining costs:** H10 (row-level rebuild of every loaded batch) remains the largest check and grows with the staged history; H12 still computes the Type 1 winners over all delivered clean rows (about 1.1 s at 12 batches); H14 hashes the whole warehouse (about 0.8 s).
+- **Existing databases** keep working before `init_db` is re-run (the `STRICT` functions return the same values, only more slowly), but `verify_schema` then reports the three functions until `init_db` replaces them.
+
+### 14.4 Verification (Phase 9)
+
+```powershell
+python -m src.database.init_db --test ; python -m src.database.verify_schema --test   # "ETL objects PASSED: ... 3 functions"
+pytest tests/unit/test_performance_rules.py tests/integration/test_performance_optimizations.py
+pytest                                                   # full suite: 932 expected
+python -m src.database.init_db ; python -m src.database.verify_schema   # main database: replaces the 3 functions only
+python -m src.etl.reconcile_warehouse --expect-baseline  # read-only; 14 checks
+```
+
+Local result (reported by the project owner, 2026-12-30, Windows 11, PostgreSQL 17): all of the above passed (932 tests twice; production reconciliation 14/14 PASS with H14 `no_trusted_baseline`). No benchmark was run locally; §14.2 is cloud PostgreSQL 16.16 only. No trusted H14 baseline has been accepted on the production database.

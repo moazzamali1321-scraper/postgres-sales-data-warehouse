@@ -190,6 +190,7 @@ def test_main_mismatch_and_success(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(vs, "database_connection", _dummy_connection)
     monkeypatch.setattr(vs, "verify_etl", lambda conn: [])
     monkeypatch.setattr(vs, "verify_load", lambda conn: [])
+    monkeypatch.setattr(vs, "verify_quality", lambda conn: [])
     monkeypatch.setattr(vs, "verify_warehouse", lambda conn: ["missing table warehouse.fact_sales"])
     assert vs.main(["--env-file", env]) == vs.EXIT_MISMATCH
     assert "MISMATCH: missing table warehouse.fact_sales" in caplog.text
@@ -211,3 +212,12 @@ def test_main_mismatch_and_success(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(vs, "verify_load", lambda conn: [])
     assert vs.main(["--env-file", env]) == vs.EXIT_OK
     assert "Load objects PASSED" in caplog.text
+
+    monkeypatch.setattr(vs, "verify_quality", lambda conn: ["missing table audit.quality_run"])
+    assert vs.main(["--env-file", env]) == vs.EXIT_MISMATCH
+    assert "MISMATCH: missing table audit.quality_run" in caplog.text
+
+    monkeypatch.setattr(vs, "verify_quality", lambda conn: [])
+    assert vs.main(["--env-file", env]) == vs.EXIT_OK
+    assert "Quality objects PASSED: 2 quality tables, 18 constraints, 1 foreign keys, 2 indexes, 1 view(s)" \
+        in caplog.text

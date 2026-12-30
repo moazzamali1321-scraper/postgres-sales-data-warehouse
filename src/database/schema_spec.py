@@ -374,6 +374,10 @@ ETL_FUNCTIONS: tuple[str, ...] = (
     "staging.try_parse_mdy_date",
 )
 
+# Phase 9 (Step 3): attributes of the parse helpers -> (volatility, strict).
+# IMMUTABLE and not STRICT, so PostgreSQL can inline them (see sql/ddl/staging/02).
+ETL_FUNCTION_ATTRIBUTES: dict[str, tuple[str, bool]] = {name: ("IMMUTABLE", False) for name in ETL_FUNCTIONS}
+
 ETL_SCHEMAS: tuple[str, ...] = ("audit", "staging")
 
 
@@ -471,5 +475,106 @@ LOAD_VIEWS: dict[str, tuple[str, ...]] = {
         "failed_check_codes", "warning_check_codes", "error_message",
         "watermark_advanced", "previous_watermark_batch_id", "new_watermark_batch_id",
         "previous_last_order_date", "new_last_order_date", "is_current_watermark_load",
+    ),
+}
+
+# ---------------------------------------------------------------------------
+# Phase 8: data-quality objects in the audit schema (sql/ddl/quality, D7).
+# Checked by verify_quality; verify_etl and verify_load skip them.
+# ---------------------------------------------------------------------------
+
+QUALITY_TABLE_COLUMNS: dict[str, list[ColumnSpec]] = {
+    "audit.quality_run": [
+        ColumnSpec("run_id", "bigint", identity=True),
+        ColumnSpec("source_name", "character varying(50)"),
+        ColumnSpec("snapshot_started_at", _TS),
+        ColumnSpec("checks_finished_at", _TS),
+        ColumnSpec("recorded_at", _TS, default="now()"),
+        ColumnSpec("expect_baseline", "boolean"),
+        ColumnSpec("passed", "boolean"),
+        ColumnSpec("exit_code", "smallint"),
+        ColumnSpec("read_only_verified", "boolean"),
+        ColumnSpec("success_load_count", "bigint"),
+        ColumnSpec("max_success_load_id", "bigint", not_null=False),
+        ColumnSpec("db_snapshot", "text"),
+        ColumnSpec("fingerprint_version", "character varying(20)"),
+        ColumnSpec("observed_fingerprint", "character varying(64)"),
+        ColumnSpec("fingerprint_tables", "jsonb"),
+        ColumnSpec("results", "jsonb"),
+        ColumnSpec("h14_status", "character varying(4)"),
+        ColumnSpec("h14_outcome", "character varying(40)"),
+        ColumnSpec("compared_baseline_id", "bigint", not_null=False),
+    ],
+    "audit.quality_baseline": [
+        ColumnSpec("baseline_id", "bigint", identity=True),
+        ColumnSpec("source_name", "character varying(50)"),
+        ColumnSpec("run_id", "bigint"),
+        ColumnSpec("kind", "character varying(10)"),
+        ColumnSpec("effective_snapshot_at", _TS),
+        ColumnSpec("fingerprint_version", "character varying(20)"),
+        ColumnSpec("fingerprint", "character varying(64)"),
+        ColumnSpec("fingerprint_tables", "jsonb"),
+        ColumnSpec("success_load_count", "bigint"),
+        ColumnSpec("run_passed", "boolean"),
+        ColumnSpec("run_h14_status", "character varying(4)"),
+        ColumnSpec("accepted_by", "character varying(100)", not_null=False),
+        ColumnSpec("accepted_db_user", "character varying(100)", not_null=False),
+        ColumnSpec("reason", "text", not_null=False),
+        ColumnSpec("accepted_at", _TS, not_null=False),
+        ColumnSpec("created_at", _TS, default="now()"),
+    ],
+}
+
+QUALITY_TABLE_CONSTRAINTS: dict[str, dict[str, str]] = {
+    "audit.quality_run": {
+        "pk_quality_run": "p",
+        "ck_quality_run_key": "c",
+        "ck_quality_run_source": "c",
+        "ck_quality_run_exit_code": "c",
+        "ck_quality_run_passed": "c",
+        "ck_quality_run_times": "c",
+        "ck_quality_run_loads": "c",
+        "ck_quality_run_snapshot": "c",
+        "ck_quality_run_fingerprint": "c",
+        "ck_quality_run_results": "c",
+        "ck_quality_run_h14": "c",
+        "ck_quality_run_h14_values": "c",
+        "uq_quality_run_baseline_source": "u",
+    },
+    "audit.quality_baseline": {
+        "pk_quality_baseline": "p",
+        "ck_quality_baseline_key": "c",
+        "ck_quality_baseline_kind": "c",
+        "ck_quality_baseline_kind_run": "c",
+        "ck_quality_baseline_acceptance": "c",
+    },
+}
+
+# name -> (table, columns, referenced table, referenced columns)
+QUALITY_FOREIGN_KEYS: dict[str, tuple[str, tuple[str, ...], str, tuple[str, ...]]] = {
+    "fk_quality_baseline_run": (
+        "audit.quality_baseline",
+        ("run_id", "source_name", "effective_snapshot_at", "fingerprint_version", "fingerprint",
+         "fingerprint_tables", "success_load_count", "run_passed", "run_h14_status"),
+        "audit.quality_run",
+        ("run_id", "source_name", "snapshot_started_at", "fingerprint_version", "observed_fingerprint",
+         "fingerprint_tables", "success_load_count", "passed", "h14_status"),
+    ),
+}
+
+# Indexes that back no constraint: name -> (table, unique, partial)
+QUALITY_INDEXES: dict[str, tuple[str, bool, bool]] = {
+    "ix_quality_run_source_snapshot": ("audit.quality_run", False, False),
+    "ix_quality_baseline_source_effective": ("audit.quality_baseline", False, False),
+}
+
+# Read-only quality views: "schema.view" -> columns in order (P8-07). Checked by verify_quality.
+QUALITY_VIEWS: dict[str, tuple[str, ...]] = {
+    "audit.v_quality_check_history": (
+        "run_id", "source_name", "snapshot_started_at", "recorded_at", "expect_baseline", "run_passed", "exit_code",
+        "read_only_verified", "success_load_count", "check_code", "check_name", "severity", "check_status",
+        "affected_count", "details", "h14_status", "h14_outcome", "compared_baseline_id", "baseline_id",
+        "baseline_kind", "accepted_by", "accepted_db_user", "acceptance_reason", "accepted_at", "h14_detection",
+        "resolved_by_baseline_id",
     ),
 }

@@ -7,6 +7,8 @@ keys, indexes, the raw-fields view and the parse functions.
 Load (Phase 5): load log, load check results and watermark tables, their
 constraints and indexes, and the validated fact_sales.batch_id foreign key.
 Phase 7: the incremental-load audit view (checked with the load objects).
+Quality (Phase 8): recorded reconciliation runs and trusted baselines, their
+constraints (including the composite baseline foreign key) and indexes.
 Read-only: it never changes the database.
 
 Usage (from the project root)::
@@ -275,27 +277,36 @@ FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname = ANY(%s)
 """
 
+_ETL_FUNCTION_ATTRIBUTES_SQL = """
+SELECT n.nspname || '.' || p.proname,
+       CASE p.provolatile WHEN 'i' THEN 'IMMUTABLE' WHEN 's' THEN 'STABLE' ELSE 'VOLATILE' END,
+       p.proisstrict
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = ANY(%s)
+"""
+
 
 def verify_etl(conn: psycopg.Connection) -> list[str]:
     """Return differences between the live audit/staging objects and the Phase 4 spec.
 
-    The Phase 5 load tables and the Phase 7 load views also live in the audit
-    schema; they are checked by ``verify_load`` and skipped here.
+    The Phase 5 load tables, the Phase 7 load views and the Phase 8 quality
+    objects also live in the audit schema; they are checked by ``verify_load``
+    and ``verify_quality`` and skipped here.
     """
     schemas = list(spec.ETL_SCHEMAS)
-    load_tables = set(spec.LOAD_TABLE_COLUMNS)
+    skipped_tables = set(spec.LOAD_TABLE_COLUMNS) | set(spec.QUALITY_TABLE_COLUMNS)
     problems: list[str] = []
 
     actual_columns: dict[str, dict[str, ActualColumn]] = {}
     for table, column, *details in conn.execute(_ETL_COLUMNS_SQL, (schemas,)).fetchall():
-        if table not in load_tables:
+        if table not in skipped_tables:
             actual_columns.setdefault(table, {})[column] = tuple(details)  # type: ignore[assignment]
     problems += compare_columns(spec.ETL_TABLE_COLUMNS, actual_columns, label="")
 
     actual_constraints = {
         f"{table}.{name}": contype
         for table, name, contype in conn.execute(_ETL_CONSTRAINTS_SQL, (schemas,))
-        if table not in load_tables
+        if table not in skipped_tables
     }
     expected_constraints = {
         f"{table}.{name}": contype
@@ -309,7 +320,7 @@ def verify_etl(conn: psycopg.Connection) -> list[str]:
     actual_fks = {
         name: (table, tuple(cols), ref, tuple(ref_cols))
         for name, table, cols, ref, ref_cols in conn.execute(_ETL_FOREIGN_KEYS_SQL, (schemas,))
-        if table not in load_tables
+        if table not in skipped_tables
     }
     problems += compare_named("foreign key", spec.ETL_FOREIGN_KEYS, actual_fks)
     for extra in sorted(set(actual_fks) - set(spec.ETL_FOREIGN_KEYS)):
@@ -321,7 +332,7 @@ def verify_etl(conn: psycopg.Connection) -> list[str]:
     actual_views = {
         name: tuple(cols)
         for name, cols in conn.execute(_ETL_VIEWS_SQL, (schemas,))
-        if name not in spec.LOAD_VIEWS
+        if name not in spec.LOAD_VIEWS and name not in spec.QUALITY_VIEWS
     }
     problems += compare_named("view", spec.ETL_VIEWS, actual_views)
     for extra in sorted(set(actual_views) - set(spec.ETL_VIEWS)):
@@ -329,6 +340,13 @@ def verify_etl(conn: psycopg.Connection) -> list[str]:
 
     actual_functions = {row[0] for row in conn.execute(_ETL_FUNCTIONS_SQL, (schemas,))}
     problems += [f"missing function {name}" for name in spec.ETL_FUNCTIONS if name not in actual_functions]
+    attributes = {name: (volatility, strict) for name, volatility, strict
+                  in conn.execute(_ETL_FUNCTION_ATTRIBUTES_SQL, (schemas,))}
+    for name, (volatility, strict) in spec.ETL_FUNCTION_ATTRIBUTES.items():
+        if name in attributes and attributes[name] != (volatility, strict):
+            found_volatility, found_strict = attributes[name]
+            problems.append(f"function {name}: found {found_volatility}{' STRICT' if found_strict else ''}, expected "
+                            f"{volatility}{' STRICT' if strict else ''} (run init_db to update it)")
     return problems
 
 
@@ -402,6 +420,58 @@ def verify_load(conn: psycopg.Connection) -> list[str]:
     return problems
 
 
+def verify_quality(conn: psycopg.Connection) -> list[str]:
+    """Return differences between the live Phase 8 quality objects and the spec (D7)."""
+    quality_tables = set(spec.QUALITY_TABLE_COLUMNS)
+    problems: list[str] = []
+
+    actual_columns: dict[str, dict[str, ActualColumn]] = {}
+    for table, column, *details in conn.execute(_ETL_COLUMNS_SQL, (["audit"],)).fetchall():
+        if table in quality_tables:
+            actual_columns.setdefault(table, {})[column] = tuple(details)  # type: ignore[assignment]
+    problems += compare_columns(spec.QUALITY_TABLE_COLUMNS, actual_columns, label="")
+
+    actual_constraints = {
+        f"{table}.{name}": contype
+        for table, name, contype in conn.execute(_ETL_CONSTRAINTS_SQL, (["audit"],))
+        if table in quality_tables
+    }
+    expected_constraints = {
+        f"{table}.{name}": contype
+        for table, constraints in spec.QUALITY_TABLE_CONSTRAINTS.items()
+        for name, contype in constraints.items()
+    }
+    problems += compare_named("constraint", expected_constraints, actual_constraints)
+    for extra in sorted(set(actual_constraints) - set(expected_constraints)):
+        problems.append(f"unexpected constraint {extra}")
+
+    actual_fks = {
+        name: (table, tuple(cols), ref, tuple(ref_cols))
+        for name, table, cols, ref, ref_cols in conn.execute(_ETL_FOREIGN_KEYS_SQL, (["audit"],))
+        if table in quality_tables
+    }
+    problems += compare_named("foreign key", spec.QUALITY_FOREIGN_KEYS, actual_fks)
+    for extra in sorted(set(actual_fks) - set(spec.QUALITY_FOREIGN_KEYS)):
+        problems.append(f"unexpected foreign key {extra}")
+
+    actual_indexes = {
+        name: (table, unique, partial)
+        for name, table, unique, partial in conn.execute(_LOAD_INDEXES_SQL)
+        if table in quality_tables
+    }
+    problems += compare_named("index", spec.QUALITY_INDEXES, actual_indexes)
+    for extra in sorted(set(actual_indexes) - set(spec.QUALITY_INDEXES)):
+        problems.append(f"unexpected index {extra}")
+
+    actual_views = {
+        name: tuple(cols)
+        for name, cols in conn.execute(_ETL_VIEWS_SQL, (["audit"],))
+        if name in spec.QUALITY_VIEWS
+    }
+    problems += compare_named("view", spec.QUALITY_VIEWS, actual_views)
+    return problems
+
+
 def row_counts(conn: psycopg.Connection) -> dict[str, int]:
     """Row count per warehouse table (informational)."""
     return {
@@ -430,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("Verifying warehouse schema in %s", config.safe_target)
     try:
         with database_connection(config) as conn:
-            problems = verify_warehouse(conn) + verify_etl(conn) + verify_load(conn)
+            problems = verify_warehouse(conn) + verify_etl(conn) + verify_load(conn) + verify_quality(conn)
             counts = row_counts(conn) if not problems else {}
     except DatabaseConnectionError as exc:
         logger.error("%s", exc)
@@ -471,6 +541,14 @@ def main(argv: list[str] | None = None) -> int:
         len(spec.LOAD_FOREIGN_KEYS),
         len(spec.LOAD_INDEXES),
         len(spec.LOAD_VIEWS),
+    )
+    logger.info(
+        "Quality objects PASSED: %d quality tables, %d constraints, %d foreign keys, %d indexes, %d view(s)",
+        len(spec.QUALITY_TABLE_COLUMNS),
+        sum(len(c) for c in spec.QUALITY_TABLE_CONSTRAINTS.values()),
+        len(spec.QUALITY_FOREIGN_KEYS),
+        len(spec.QUALITY_INDEXES),
+        len(spec.QUALITY_VIEWS),
     )
     return EXIT_OK
 

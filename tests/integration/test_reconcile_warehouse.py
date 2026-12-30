@@ -88,7 +88,7 @@ def test_real_file_reconciles_with_baseline_totals(load_env):
     report = reconcile(env, expect_baseline=True)
     assert report.passed and report.exit_code == 0 and report.wrote_nothing
     results = by_code(report)
-    assert all(r.status == "PASS" for r in report.results) and len(report.results) == 9
+    assert all(r.status == "PASS" for r in report.results) and len(report.results) == 14  # H01-H08, H10-H14, H09
     metrics = results["H09"].details["metrics"]
     assert all(m["match"] for m in metrics.values())
     totals = results["H08"].details
@@ -204,7 +204,8 @@ def test_modified_measures_and_keys_are_detected(load_env):
     env.conn.execute("UPDATE warehouse.fact_sales SET sales_amount = sales_amount + 1 WHERE source_row_id = 1")
     env.conn.execute("UPDATE warehouse.fact_sales SET customer_key = %s WHERE source_row_id = 3", (other_customer,))
     report = reconcile(env)
-    assert failed(report) == {"H04"}  # generated measures follow the change, so H07 still holds
+    # generated measures follow the change, so H07 still holds; the hand-inserted customer has no provenance (H13)
+    assert failed(report) == {"H04", "H13"}
     details = by_code(report)["H04"].details
     assert details["columns"]["sales_amount"] == 1 and details["columns"]["customer"] == 1
     assert [e["row_id"] for e in details["examples"]] == [1, 3]

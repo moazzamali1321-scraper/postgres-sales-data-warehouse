@@ -39,6 +39,11 @@ LOAD_FILES = [
     "04_fact_sales_batch_fk.sql",
     "05_v_incremental_load_audit.sql",
 ]
+QUALITY_FILES = [
+    "01_quality_run.sql",
+    "02_quality_baseline.sql",
+    "03_v_quality_check_history.sql",
+]
 ALL_SQL = sorted((PROJECT_ROOT / "sql").rglob("*.sql"))
 
 
@@ -178,7 +183,9 @@ def recorded_calls(monkeypatch):
 
 def test_initialise_applies_schemas_then_ddl_in_order(fake_config: DatabaseConfig, recorded_calls):
     init_db.initialise_database(fake_config)
-    assert recorded_calls == ["create_db", "02_create_schemas.sql", *EXPECTED_FILES, *ETL_FILES, *LOAD_FILES]
+    assert recorded_calls == [
+        "create_db", "02_create_schemas.sql", *EXPECTED_FILES, *ETL_FILES, *LOAD_FILES, *QUALITY_FILES
+    ]
 
 
 def test_initialise_without_load(fake_config: DatabaseConfig, recorded_calls):

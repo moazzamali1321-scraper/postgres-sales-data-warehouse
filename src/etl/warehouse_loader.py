@@ -16,6 +16,28 @@ from src.etl import batch_log, load_spec
 
 FACT_ACTIONS: tuple[str, ...] = ("insert", "update", "unchanged", "stale")
 
+# Phase 9 (Step 2): the five tables a load writes. Their statistics are
+# refreshed in the load's work transaction after the fact UPSERT and before the
+# post-load checks (L04-L10), so L06 and the other checks plan with the new
+# rows, and the statistics commit with the load: a reconciliation right after
+# the load no longer depends on when autovacuum runs. SKIP_LOCKED: the work
+# transaction runs with a lock_timeout, and a plain ANALYZE would wait (and
+# then fail the load) while a concurrent load of another source holds the same
+# lock until its commit; with SKIP_LOCKED this load skips the refresh instead,
+# and concurrent loads are never serialised by it.
+# fact_sales: its key and lineage columns (the measures are never filtered or
+# joined on); the four dimensions: every column (they are small). About 40 ms.
+WAREHOUSE_STATISTICS_COLUMNS: dict[str, tuple[str, ...]] = {
+    "warehouse.fact_sales": ("batch_id", "source_row_id", "order_id", "order_date_key", "ship_date_key",
+                             "customer_key", "product_key", "location_key", "ship_mode_key"),
+    "warehouse.dim_customer": (),
+    "warehouse.dim_product": (),
+    "warehouse.dim_location": (),
+    "warehouse.dim_ship_mode": (),
+}
+REFRESH_WAREHOUSE_STATISTICS = "ANALYZE (SKIP_LOCKED) " + ", ".join(
+    f"{table} ({', '.join(columns)})" if columns else table for table, columns in WAREHOUSE_STATISTICS_COLUMNS.items())
+
 
 @dataclass(frozen=True)
 class DimensionCounts:
@@ -81,6 +103,11 @@ def classify_fact_rows(
 def upsert_facts(conn: psycopg.Connection, batch_id: int) -> int:
     """Insert or update facts from tmp_fact_load; returns the number of rows written."""
     return conn.execute(_sql(load_spec.UPSERT_FACTS_SCRIPT), {"batch_id": batch_id}).rowcount
+
+
+def refresh_statistics(conn: psycopg.Connection) -> None:
+    """ANALYZE the load-mutated warehouse tables inside the work transaction (Phase 9, Step 2)."""
+    conn.execute(REFRESH_WAREHOUSE_STATISTICS)
 
 
 def advance_watermark(

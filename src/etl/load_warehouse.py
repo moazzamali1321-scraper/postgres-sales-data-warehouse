@@ -361,6 +361,7 @@ def _apply_batch(work, source_name, result: BatchLoadResult, last_order_date, lo
     result.dimension_counts = {name: counts.as_dict() for name, counts in dims.items()}
     result.facts = warehouse_loader.classify_fact_rows(work, batch_id, last_order_date, lookback_days)
     rowcount = warehouse_loader.upsert_facts(work, batch_id)
+    warehouse_loader.refresh_statistics(work)  # Phase 9: L04-L10 and later readers plan with these rows
 
     params.update(
         fact_rowcount=rowcount,

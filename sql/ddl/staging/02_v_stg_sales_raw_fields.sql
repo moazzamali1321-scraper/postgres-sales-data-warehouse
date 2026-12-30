@@ -9,6 +9,11 @@
 -- Parse helpers never raise errors: they return NULL for anything that is not
 -- valid, so one bad value cannot abort a batch. Dates are parsed explicitly as
 -- M/D/YYYY, independent of the server's DateStyle setting.
+-- Phase 9 (Step 3): the helpers are not declared STRICT. PostgreSQL inlines a
+-- single-expression SQL function only when that cannot change NULL behaviour,
+-- and a CASE body is not strict, so STRICT kept them from being inlined (about
+-- 4x slower). The result is unchanged: a NULL input fails the regular
+-- expression test, so every helper still returns NULL for NULL.
 -- Trimming removes spaces, tabs, CR and LF at both ends (rule T-01).
 --
 -- Safe to re-run: CREATE OR REPLACE.
@@ -18,14 +23,14 @@ BEGIN;
 
 CREATE OR REPLACE FUNCTION staging.try_parse_int(value text)
 RETURNS integer
-LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
 AS $$
     SELECT CASE WHEN value ~ '^[0-9]{1,9}$' THEN value::integer END
 $$;
 
 CREATE OR REPLACE FUNCTION staging.try_parse_decimal4(value text)
 RETURNS numeric
-LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
 AS $$
     -- At most 8 integer digits and 4 decimals: fits numeric(12,4) without rounding.
     SELECT CASE WHEN value ~ '^-?[0-9]{1,8}([.][0-9]{1,4})?$' THEN value::numeric END
@@ -33,7 +38,7 @@ $$;
 
 CREATE OR REPLACE FUNCTION staging.try_parse_mdy_date(value text)
 RETURNS date
-LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
 AS $$
     -- Nested CASE guarantees evaluation order, so no cast or make_date() call
     -- ever sees an invalid value.
