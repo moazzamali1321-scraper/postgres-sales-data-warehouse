@@ -1,72 +1,165 @@
 # PostgreSQL Sales Data Warehouse
 
-<!-- CI badge: after publishing the repository, replace OWNER/REPOSITORY and uncomment:
-[![CI](https://github.com/OWNER/REPOSITORY/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPOSITORY/actions/workflows/ci.yml)
--->
 
-A data engineering portfolio project: a **star-schema sales data warehouse** in PostgreSQL with a Python-orchestrated, **incremental and idempotent ETL pipeline**, data quality checks at every stage, full-history reconciliation with a tamper-evident SHA-256 fingerprint, 23 read-only analytical SQL reports, validated backups with restore verification, and an automated test suite of 1,338 tests.
+[![CI](https://github.com/moazzamali1321-scraper/postgres-sales-data-warehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/moazzamali1321-scraper/postgres-sales-data-warehouse/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.13-blue?logo=python&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
 
-**Status:** Phases 1–11 are implemented and verified in the cloud development environment and on Windows 11 (PostgreSQL 17). Phases 1–10 are committed (latest commit `9d8eb1b`); Phase 11 is locally verified but not yet committed. Details: [PROJECT_PROGRESS.md](PROJECT_PROGRESS.md).
+A production-oriented **PostgreSQL Sales Data Warehouse** featuring a star-schema architecture, Python-based incremental ETL, automated data quality checks, full-history reconciliation, 23 analytical SQL reports, pipeline orchestration, and validated backup and recovery.
+
+**Project Status:** Phases 1–11 completed and committed. Verified locally on Windows 11 and in the cloud development environment. GitHub Actions CI successfully passed.
+
+**Latest Commit:** `520b28b` — Pipeline Orchestration & Production Readiness
+
+**Repository:** [moazzamali1321-scraper/postgres-sales-data-warehouse](https://github.com/moazzamali1321-scraper/postgres-sales-data-warehouse)
+
+**Documentation:** [Project Progress](PROJECT_PROGRESS.md) · [Architecture](docs/architecture.md) · [Operations Guide](docs/operations.md)
 
 ---
 
+
+
 ## Overview
 
-**Superstore Retail Co.** is a fictional US retailer of office supplies, furniture and technology selling to Consumer, Corporate and Home Office customers in four regions. The warehouse answers 15 business questions (BR-01 … BR-15): revenue, orders and units, monthly and yearly trends, top products and customers, category and regional performance, average order value, discount impact, profitability, customer segments, RFM and cohort retention, and shipping performance ([docs/business_requirements.md](docs/business_requirements.md)).
+**Superstore Retail Co.** is a fictional US retail business selling office supplies, furniture and technology to Consumer, Corporate and Home Office customers across four regions.
 
-**Source data:** *Sample Superstore* (21 columns, 9,994 order lines, January 2014 – December 2017; 5,009 orders, 793 customers, 1,894 products, 632 ship-to locations).
+This data warehouse addresses 15 business requirements (BR-01 to BR-15), covering:
 
-- Original source: Tableau sample data ("Sample - Superstore"), also on [Kaggle](https://www.kaggle.com/datasets/vivek468/superstore-dataset-final).
-- No licence is formally stated, so the raw file is **not committed**. Download it to `data/raw/superstore_raw.csv` and verify it against the tracked checksum `data/raw/superstore_raw.csv.sha256` (SHA-256 `58fb59c63089e564d835e4aabe19d371757de1137a5bf1888243ae386c4b7a97`, Windows-1252); see [docs/source_data.md §6](docs/source_data.md#6-acquisition-record-).
-- The raw file is never modified; all cleaning happens in documented SQL.
+- Sales revenue, orders, units and business trends
+- Product, customer, category and regional performance
+- Profitability, discount impact and average order value
+- Customer segmentation, RFM analysis and cohort retention
+- Shipping performance
+
+Full requirements: [Business Requirements](docs/business_requirements.md).
+
+### Source Dataset
+
+The project uses the **Sample Superstore** dataset:
+
+| Dataset Metric | Value |
+|---|---:|
+| Source columns | 21 |
+| Order lines | 9,994 |
+| Orders | 5,009 |
+| Customers | 793 |
+| Products | 1,894 |
+| Ship-to locations | 632 |
+| Date range | Jan 2014 – Dec 2017 |
+
+- Original source: Tableau Sample Superstore dataset, also available on [Kaggle](https://www.kaggle.com/datasets/vivek468/superstore-dataset-final).
+- The raw file is not committed because no formal licence is stated. Download it to `data/raw/superstore_raw.csv` and verify it against `data/raw/superstore_raw.csv.sha256` (SHA-256: `58fb59c63089e564d835e4aabe19d371757de1137a5bf1888243ae386c4b7a97`, Windows-1252).
+- The source file is never modified. Data cleaning and transformation happen in documented SQL.
+
+Acquisition details: [Source Data Documentation](docs/source_data.md).
 
 ## Architecture
 
+The project follows a layered architecture in PostgreSQL, with Python coordinating the ETL workflow and SQL handling data transformation.
+
 ```mermaid
 flowchart LR
-    A[CSV batch file] -->|Python + COPY| B[staging<br/>raw JSONB records]
-    B -->|SQL cleanse + validate| C[staging<br/>clean typed rows]
-    C -->|UPSERT, one batch per transaction| D[warehouse<br/>star schema]
-    D --> R[reconciliation<br/>H01-H14, read-only]
-    D --> E[23 analytical reports]
-    F[(audit<br/>batches · DQ results · loads · watermark · quality runs)] -.-> B
+    A[CSV Batch File] -->|Python + COPY| B[Raw Staging<br/>JSONB Records]
+    B -->|SQL Cleansing + Validation| C[Clean Staging<br/>Typed Rows]
+    C -->|Transactional UPSERT| D[Warehouse<br/>Star Schema]
+    D --> R[Reconciliation<br/>H01–H14]
+    D --> E[23 Analytical Reports]
+
+    F[(Audit Schema<br/>Batches, Loads, Watermarks<br/>Quality Results)] -.-> B
     F -.-> D
-    P{{run_pipeline}} -. orchestrates .-> B
+
+    P{{Pipeline Orchestrator}} -.-> B
     P -.-> D
     P -.-> R
     P -.-> E
 ```
 
-Python orchestrates and moves data; PostgreSQL transforms it with set-based SQL. Each layer has its own schema (`staging`, `warehouse`, `audit`). Details: [docs/architecture.md](docs/architecture.md).
+### Warehouse Data Model
 
-| Table | Type | Grain / business key |
+The warehouse uses a star schema with one fact table and five dimensions.
+
+| Table | Type | Grain / Business Key |
 |---|---|---|
 | `fact_sales` | Fact | One row per source order line (`Row ID`) |
-| `dim_date` | Role-playing dimension (order and ship date) | One row per calendar day |
+| `dim_date` | Role-playing dimension (order date and ship date) | One row per calendar day |
 | `dim_customer` | Dimension | `customer_id` |
 | `dim_product` | Dimension | (`product_id`, `product_name`) |
-| `dim_location` | Dimension (region hierarchy) | (`country`, `state`, `city`, `postal_code`) |
+| `dim_location` | Dimension | Country, state, city and postal code |
 | `dim_ship_mode` | Dimension | `ship_mode_name` |
 
-Star schema details: [docs/data_model.md](docs/data_model.md).
+Details: [Architecture](docs/architecture.md) · [Data Model](docs/data_model.md).
 
 ## Technology Stack
 
-PostgreSQL 17 (Docker) · SQL · Python 3.13 · psycopg 3 · python-dotenv · pytest · pandas (tests only) · ruff · PowerShell · GitHub Actions · Git. Deliberately no Airflow, Spark, Kafka or dbt: the data volume does not need them. Pinned versions: [requirements.txt](requirements.txt) (runtime) and [requirements-dev.txt](requirements-dev.txt) (development). Details: [docs/technology_stack.md](docs/technology_stack.md).
+| Area | Technologies |
+|---|---|
+| Database | PostgreSQL 17, SQL |
+| Programming | Python 3.13 |
+| Database access | psycopg 3 |
+| Configuration | python-dotenv |
+| Testing | pytest, pandas |
+| Code quality | Ruff |
+| Automation | PowerShell, GitHub Actions |
+| Version control | Git, GitHub |
+
+The implementation deliberately avoids Airflow, Spark, Kafka and dbt because the project's data volume does not require distributed processing or additional orchestration infrastructure.
+
+Dependencies: [Runtime](requirements.txt) · [Development](requirements-dev.txt).
 
 ## Features
 
-**Extraction and staging** — every CSV record lands as a JSONB array of its decoded field values, so even malformed records are kept; 33 recorded checks per batch (file checks F01–F07, row rules R01–R13 with a rejection log, blocking reconciliation B01–B04 with exact totals inside PostgreSQL, warnings and information); duplicate Row IDs resolved deterministically; one transaction per batch; identical files are skipped; advisory locks prevent concurrent runs.
+### 1. Extraction and Staging
 
-**Incremental warehouse loading** — successful batches load in strict order, one per transaction: Type 1 dimensions, a fact UPSERT on `source_row_id` that writes only new or changed rows with batch lineage, a watermark, late-arriving rows flagged (never dropped), 10 load checks (L01–L10), and concurrency safety tested with threads, killed connections and timeouts.
+- Preserves every decoded CSV record as a JSONB array, including malformed records.
+- Implements file-level checks (F01–F07), row-level rules (R01–R13) and blocking reconciliation checks (B01–B04).
+- Maintains rejection evidence and deterministic duplicate `Row ID` resolution.
+- Uses one transaction per batch, skips identical files and applies advisory locks to prevent concurrent extraction.
 
-**Data quality and reconciliation** — a read-only full-history reconciliation (H01–H14): missing and extra facts, lineage, values, latest versions, references, measure identities, totals, the exact raw-file baseline, staging evidence, watermark consistency, dimension attributes and provenance, and unexpected changes detected through a SHA-256 fingerprint of the whole warehouse against a trusted baseline. Quality runs are recorded only on request, and a failed fingerprint check can only be trusted through an explicit, audited acceptance.
+### 2. Incremental Warehouse Loading
 
-**Performance** — planner statistics refreshed inside the batch transactions, inlinable parse functions and exact rewrites of the heaviest checks: repeated extraction of the full file about 72 s → 3 s and full reconciliation 10.3 s → 4.9 s at 12 batches (cloud benchmarks), with identical results.
+- Processes successful batches in strict order, one batch per transaction.
+- Maintains Type 1 dimensions and performs fact UPSERTs using `source_row_id`.
+- Writes only new or changed fact rows while preserving batch lineage.
+- Tracks watermarks and flags late-arriving records instead of silently dropping them.
+- Runs 10 warehouse load checks (L01–L10).
 
-**Pipeline orchestration (Phase 11)** — one command runs connection check → schema verification → extraction → load → reconciliation → optional quality recording → optional report export, stops at the first blocking failure, treats "no new data" as success, and returns a documented exit code; a PowerShell wrapper for Windows Task Scheduler; run history as JSON lines.
+### 3. Data Quality and Reconciliation
 
-**Backup and recovery (Phase 11)** — checksummed `pg_dump` backups with archive validation, evidence (row counts, fingerprint, KPI scorecard) and retention of the 7 newest valid backups; restore verification into a separate `*_test` database that checks the schema, reconciliation and KPIs and compares them with the evidence.
+- Executes 14 read-only full-history reconciliation checks (H01–H14).
+- Validates fact completeness, lineage, measures, dimension references, staging evidence and watermark consistency.
+- Uses a SHA-256 warehouse fingerprint to detect unexpected changes against a trusted baseline.
+- Records quality runs only when explicitly requested.
+- Requires explicit, audited acceptance before trusting a failed fingerprint baseline.
+
+### 4. Performance Optimization
+
+Cloud benchmarks demonstrated:
+
+| Operation | Before | After |
+|---|---:|---:|
+| Repeated full-file extraction | ~72 s | ~3 s |
+| Full reconciliation at 12 batches | 10.3 s | 4.9 s |
+
+Optimizations include transaction-aware planner statistics, inlinable parsing functions and targeted SQL rewrites. Results remained identical in the benchmark tests.
+
+### 5. Pipeline Orchestration
+
+- Runs connection checks, schema verification, extraction, loading and reconciliation through one command.
+- Supports optional quality recording and analytical report exports.
+- Stops at the first blocking failure and returns documented exit codes.
+- Treats skipped or unchanged data as successful no-new-data outcomes.
+- Includes a PowerShell wrapper for Windows Task Scheduler and JSON Lines run history.
+
+### 6. Backup and Recovery
+
+- Creates validated custom-format `pg_dump` backups.
+- Verifies archive integrity and stores SHA-256 checksums.
+- Records backup evidence, including row counts, warehouse fingerprint and KPI scorecard.
+- Retains the seven newest valid backups.
+- Restores only into a separate, new `_test` database.
+- Verifies restored schema, reconciliation results and KPI evidence against the original backup.
+
+
 
 ## Pipeline
 
@@ -122,24 +215,49 @@ The production warehouse holds the full source file and reproduces the documente
 | Average order value | 458.61 |
 | Reconciliation | H01–H14 executed; H14 reported `no_trusted_baseline`; production baseline acceptance remains pending. Fingerprint: `7a170f6f…d4562ac0` |
 
-## Testing
 
-1,338 pytest tests (916 unit tests that need no database, 422 integration tests):
+## Testing & Quality Assurance
 
-- integration tests run **only** against a dedicated database whose name ends with `_test` and differs from `DB_NAME`; the configuration refuses anything else before connecting;
-- tests that need the real CSV are marked `needs_real_file` and skip only when the file is absent (a changed file fails);
-- business figures are checked against the exact baseline, published Superstore figures and an independent pandas/Decimal oracle; concurrency, failure, restore and end-to-end pipeline scenarios are covered;
-- ruff (`E,F,W,I,B,UP`, line length 120) and `git diff --check` are part of every verification;
-- GitHub Actions runs lint, unit and integration tests against a throwaway PostgreSQL 17 service ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+The project includes **1,338 automated pytest tests**: 916 unit tests and 422 integration tests.
+
+### Verification Results
+
+| Environment | Result |
+|---|---|
+| Cloud development (PostgreSQL 16.16) | 1,337 passed, 1 skipped; verified twice |
+| Local Windows 11 (PostgreSQL 17) | 916 unit tests passed; 415 integration tests passed, 7 skipped |
+| Real Docker restore test | 1 passed separately on Windows 11 |
+| GitHub Actions CI (PostgreSQL 17) | Passed successfully |
+
+### Test Coverage
+
+- Integration tests run only against a dedicated database ending in `_test`, separate from the production database.
+- Real-CSV tests use the `needs_real_file` marker. They skip only when the source file is absent; checksum mismatches fail.
+- Analytical results are validated against exact baselines, published Superstore figures and an independent pandas/Decimal oracle.
+- Concurrency, incremental loading, failure handling, backup/restore safety and end-to-end pipeline scenarios are covered.
+- Ruff linting uses `E,F,W,I,B,UP` rules with a 120-character line limit.
+
+### Run Tests Locally
 
 ```powershell
+# Install development dependencies
 python -m pip install -r requirements-dev.txt
-python -m pytest tests\unit
-python -m pytest                                   # needs TEST_DB_* in .env
-python -m ruff check .
+
+# Run unit tests
+python -m pytest tests/unit
+
+# Run complete test suite
+python -m pytest
+
+# Run lint checks
+python -m ruff check --select E,F,W,I,B,UP --line-length 120 .
 ```
 
-Results are reported separately for the cloud development environment and the local Windows machine; a local result is recorded only after it has been run there.
+**CI:** GitHub Actions automatically runs linting, unit tests and integration tests using a PostgreSQL 17 service container. The workflow is defined in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+**Note:** The raw Superstore CSV is not committed to this repository. Tests requiring that file are skipped when it is unavailable. The Windows integration results also include environment-dependent skips; the real Docker restore test was executed separately and passed.
+
+
 
 ## Backup and Recovery
 
