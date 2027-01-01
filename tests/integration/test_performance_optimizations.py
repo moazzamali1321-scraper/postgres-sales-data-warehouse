@@ -16,6 +16,8 @@ import threading
 import time
 from decimal import Decimal
 
+import pytest
+
 from src.database import init_db
 from src.database.connection import get_connection
 from src.database.verify_schema import verify_etl
@@ -265,6 +267,7 @@ def all_source_values() -> list[str]:
     return sorted(values)
 
 
+@pytest.mark.needs_real_file  # Phase 11 (G8): skipped only when the real CSV is absent
 def test_parse_functions_are_inlinable_and_return_exactly_what_the_strict_versions_did(rollback_conn):
     conn = rollback_conn
     assert strict_flags(conn) == {"try_parse_int": False, "try_parse_decimal4": False, "try_parse_mdy_date": False}
@@ -310,6 +313,7 @@ def test_init_db_upgrades_an_existing_database_to_the_inlinable_definitions(init
             init_db.initialise_database(config, create_database=False)  # never leave the test database behind
 
 
+@pytest.mark.needs_real_file  # Phase 11 (G8): skipped only when the real CSV is absent
 def test_transformation_output_is_unchanged_for_the_complete_source_file(load_env):
     """The clean rows and rejections of the full file equal those of the STRICT definitions."""
     env = load_env

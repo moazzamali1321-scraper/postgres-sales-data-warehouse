@@ -136,6 +136,7 @@ def test_type1_dimension_winner_and_overwrite_warning(load_env):
     assert env.scalar("SELECT segment FROM warehouse.dim_customer WHERE customer_key = -1") == "Unknown"
 
 
+@pytest.mark.needs_real_file  # Phase 11 (G8): skipped only when the real CSV is absent
 def test_real_source_file_loads_with_expected_totals(load_env):
     env = load_env
     extracted = run_extract(env.config, DEFAULT_SOURCE_FILE, force=True, max_reject_pct=Decimal(5),

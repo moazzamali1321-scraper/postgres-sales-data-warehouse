@@ -43,9 +43,22 @@ def test_no_destructive_sql_in_project_scripts(path):
     assert not re.search(r"\b(DELETE\s+FROM|DROP\s+\w+|TRUNCATE)\b", read(path), re.I), path
 
 
+# Phase 11 (G12, approved): the only exception is the explicit, separate removal of a restore
+# database (``verify_restore drop``), which repeats the *_test name guard and needs --confirm.
+DROP_ALLOWED = {"src/database/verify_restore.py": 'sql.SQL("DROP DATABASE {}")'}
+
+
 def test_no_destructive_sql_in_production_python():
     pattern = re.compile(r"\b(DELETE\s+FROM|DROP\s+(TABLE|SCHEMA|DATABASE|VIEW|FUNCTION|INDEX)|TRUNCATE\b)", re.I)
-    offenders = [str(p) for p in SRC_DIR.rglob("*.py") if pattern.search(p.read_text(encoding="utf-8"))]
+    offenders = []
+    for path in SRC_DIR.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        allowed = DROP_ALLOWED.get(path.relative_to(PROJECT_ROOT).as_posix())
+        if allowed is not None:
+            assert text.count(allowed) == 1, path  # exactly the one guarded statement
+            text = text.replace(allowed, "")
+        if pattern.search(text):
+            offenders.append(str(path))
     assert offenders == []
 
 

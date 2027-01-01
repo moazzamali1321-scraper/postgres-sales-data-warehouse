@@ -44,7 +44,7 @@ from tests.integration.analytics_oracle import (
 )
 from tests.integration.cleanup import TEST_SOURCE_PREFIX, cleanup_batches, cleanup_loads
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.needs_real_file]  # Phase 11 (G8): whole module
 
 BASELINE = {
     "order_lines": 9994, "orders": 5009, "units": 37873,

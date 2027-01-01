@@ -48,6 +48,8 @@ from src.logging_config import configure_logging
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_LOG_FILE = PROJECT_ROOT / "logs" / "init_db.log"  # Phase 11 (G4)
+
 SCHEMA_SCRIPT = PROJECT_ROOT / "sql" / "setup" / "02_create_schemas.sql"
 WAREHOUSE_DDL_DIR = PROJECT_ROOT / "sql" / "ddl" / "warehouse"
 
@@ -195,10 +197,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Create schemas only, without warehouse, audit, staging or load tables (Phase 2 behaviour)",
     )
     parser.add_argument("--test", action="store_true", help="Target the test database (TEST_DB_* settings)")
+    parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE,
+                        help="Rotating log file (default %(default)s); console output is unchanged")
     args = parser.parse_args(argv)
 
     try:
-        configure_logging(load_log_level(args.env_file))
+        configure_logging(load_log_level(args.env_file), args.log_file)
         config = load_database_config(prefix=TEST_PREFIX if args.test else DEFAULT_PREFIX, env_file=args.env_file)
         logger.info("Initialising %s", config.safe_target)
         initialise_database(
@@ -209,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             include_load=not args.schemas_only,
         )
     except ConfigurationError as exc:
-        configure_logging("INFO")  # LOG_LEVEL itself may be the invalid setting
+        configure_logging("INFO", args.log_file)  # LOG_LEVEL itself may be the invalid setting
         logger.error("Configuration error: %s", exc)
         return 1
     except DatabaseConnectionError as exc:

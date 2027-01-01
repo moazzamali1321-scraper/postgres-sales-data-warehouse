@@ -25,6 +25,7 @@ import psycopg
 
 from src.database.config import (
     DEFAULT_ENV_FILE,
+    PROJECT_ROOT,
     ConfigurationError,
     DatabaseConfig,
     load_database_config,
@@ -34,6 +35,8 @@ from src.database.connection import DatabaseConnectionError, database_connection
 from src.logging_config import configure_logging
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_LOG_FILE = PROJECT_ROOT / "logs" / "check_connection.log"  # Phase 11 (G4)
 
 REQUIRED_SCHEMAS: tuple[str, ...] = ("staging", "warehouse", "audit")
 MINIMUM_SERVER_VERSION_NUM = 140000  # project target: PostgreSQL 14+
@@ -100,13 +103,15 @@ def main(argv: list[str] | None = None) -> int:
     """Command-line entry point. Returns a process exit code (see module docstring)."""
     parser = argparse.ArgumentParser(description="Check PostgreSQL connectivity and warehouse schemas.")
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Path to the .env file")
+    parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE,
+                        help="Rotating log file (default %(default)s); console output is unchanged")
     args = parser.parse_args(argv)
 
     try:
-        configure_logging(load_log_level(args.env_file))
+        configure_logging(load_log_level(args.env_file), args.log_file)
         config = load_database_config(env_file=args.env_file)
     except ConfigurationError as exc:
-        configure_logging("INFO")  # LOG_LEVEL itself may be the invalid setting
+        configure_logging("INFO", args.log_file)  # LOG_LEVEL itself may be the invalid setting
         logger.error("Configuration error: %s", exc)
         return EXIT_CONFIG
 

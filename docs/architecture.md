@@ -1,7 +1,6 @@
 # Warehouse Architecture
 
-**Phase:** 1 – Design, updated through Phase 7. Components marked as implemented exist: environment, database setup, star schema, extraction, staging, the warehouse load (Phase 5) and the Phase 6 unit-price view and full-history reconciliation (commit `3d73ed6`) are verified in the cloud and locally (as you reported; the main database was loaded on 2026-12-27). The Phase 7 incremental-load audit view and audit-timestamp correction are verified in the cloud and locally (as reported on 2026-12-28), committed in 752b538. Phases 8 and 9 are also committed in 6d5d279. The Phase 10 analytics layer (Layer 5) is implemented and verified in the cloud; local verification is in progress. The Phase 10 analytics layer (Layer 5) is implemented and verified in the cloud; local verification is pending. Everything else, such as batch splitting and archiving, is **planned**.
-
+**Phase:** 1 – Design, updated through Phase 11. Components marked as implemented exist. Phases 1–11 are implemented and verified in the cloud and on Windows 11. Phases 1–10 are committed (latest commit `9d8eb1b`); Phase 11 is locally verified but not yet committed. The main database was loaded on 2026-12-27. Batch-file splitting and file archiving remain **planned**.
 ---
 
 ## 1. High-Level Data Flow
@@ -153,8 +152,9 @@ Full details: [etl_strategy.md](etl_strategy.md).
 
 | Environment | Purpose | PostgreSQL | Status |
 |---|---|---|---|
-| **Cloud development** | Claude builds and runs automated tests during each phase | 16.16 (native Linux), `sales_warehouse` + `sales_warehouse_test`, non-superuser role | ✅ Phases 2, 3 and 4 verified by Claude |
-| **Local – Windows 11** | Your verification run and day-to-day use | **17.12 in Docker** (container `sales-warehouse-db`), `sales_warehouse` + `sales_warehouse_test`; Python 3.13.5 `.venv` on D | ✅ Phases 2 and 3 verified by you (Phase 3: commit `97dc117`) · ✅ Phase 4 verified by you (2026-12-26): `init_db` + `verify_schema` passed on test and main, real CSV extraction succeeded (9,994 valid, 0 rejected), identical re-run skipped. After the audit fixes: `init_db --test` + `verify_schema --test` passed and the full pytest suite passed locally (389/389) |
+| **Cloud development** | Code is developed and the automated tests are run during each phase | 16.16 (native Linux), `sales_warehouse` + `sales_warehouse_test`, non-superuser role | ✅ Every phase verified before delivery (results in [PROJECT_PROGRESS.md](../PROJECT_PROGRESS.md)) |
+| **Local – Windows 11** | Local verification and day-to-day use | **17.12 in Docker** (container `sales-warehouse-db`), `sales_warehouse` + `sales_warehouse_test`; Python 3.13.5 `.venv` on D | ✅ Phases 2–11 verified locally by the project owner. Phase 11: 916 unit tests passed, 415 integration tests passed, 7 skipped; real Docker restore test passed separately; Ruff and PowerShell syntax checks passed. Phase 11 not yet committed. |
+| **Continuous integration** (Phase 11) | Lint, unit and integration tests on every push and pull request | `postgres:17` service container, `sales_warehouse_test` only | Workflow validated with actionlint; not yet run on GitHub (no remote configured) |
 
 Both environments run the **same code**. Differences are isolated in configuration (`.env`): host, port, database name, user and password. Paths are built with `pathlib` so they work on both Windows and Linux. Setup steps: [environment_setup.md](environment_setup.md).
 
@@ -199,25 +199,38 @@ flowchart LR
     ACC["etl/accept_quality_baseline.py<br/>explicit acceptance"] --> QR
     QR --> CON
     SPEC["schema_spec.py<br/>expected structure"] --> VER
+    PIPE["pipeline/run_pipeline.py<br/>connection → schema → extract →<br/>load → reconcile → record? → reports?"] --> CHK
+    PIPE --> VER
+    PIPE --> EXT
+    PIPE --> LOAD
+    PIPE --> REC
+    PIPE --> RPT["analytics/reports.py<br/>read-only reports, CSV"]
+    BAK["database/backup.py<br/>pg_dump -Fc, validation,<br/>SHA-256, retention"] --> CON
+    RST["database/verify_restore.py<br/>restore into a new *_test DB,<br/>checks, comparison"] --> CON
+    HC["database/check_test_database.py<br/>read-only health check"] --> CON
 ```
 
 - **One place for settings:** every module gets its connection settings from `config.py`.
 - **One way to connect:** `database_connection()` commits on success, rolls back on error, always closes, and enforces `DB_CONNECT_TIMEOUT`.
 - **No secrets in output:** the password is excluded from `repr`, error messages are scrubbed, and logs show only `user@host:port/db`.
+- **Test-database guard (Phase 11):** whenever `TEST_DB_*` settings are loaded, the name must end with `_test`, must not be a reserved database and must differ from `DB_NAME`; otherwise the configuration fails before any connection.
 
 ---
 
 ## 5. Planned Project Structure
 
-> ✅ = exists now (after Phase 10). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
+> ✅ = exists now (after Phase 11). Everything else is planned and will be created in the phase that first needs it. No empty folders are created in advance.
 
 ```text
 D:\postgres-sales-data-warehouse\
 ├── README.md                    ✅
 ├── PROJECT_PROGRESS.md          ✅
-├── requirements.txt             ✅ approved dependencies (exact pins)
+├── requirements.txt             ✅ runtime dependencies (exact pins)
+├── requirements-dev.txt         ✅ development dependencies: -r requirements.txt + pytest, pandas, ruff (Phase 11)
+├── pyproject.toml               ✅ ruff configuration only (Phase 11)
+├── .github\workflows\ci.yml     ✅ CI: lint, unit and integration tests on PostgreSQL 17 (Phase 11)
 ├── pytest.ini                   ✅ test paths, markers (integration)
-├── .gitignore                   ✅ excludes .env, .venv, logs, raw data
+├── .gitignore                   ✅ excludes .env, .venv, caches, logs, backups, reports, raw data
 ├── .env.example                 ✅ configuration template (tracked); real .env is git-ignored
 ├── docs\                        ✅ all project documentation
 ├── data\
@@ -240,15 +253,21 @@ D:\postgres-sales-data-warehouse\
 │   └── analytics\               ✅ 23 read-only reports in kpi\, sales\, profitability\, customers\, products\, regional\, shipping\ (Phase 10)
 ├── src\                         ✅ Python package
 │   ├── logging_config.py        ✅ shared logging setup
-│   ├── database\                ✅ config, connection, init_db, check_connection, schema_spec, verify_schema
+│   ├── database\                ✅ config, connection, init_db, check_connection, schema_spec, verify_schema;
+│                                   backup, verify_restore, check_test_database (Phase 11)
 │   ├── etl\                     ✅ source_spec, source_file, batch_log, staging_loader, validation, extract_stage;
 │                                   load_spec, load_log, warehouse_loader, load_checks, load_warehouse (Phase 5);
 │                                   reconcile_warehouse (Phase 6); quality_runs, accept_quality_baseline (Phase 8)
-│   └── analytics\               ✅ reports (registry, validation, read-only run, CSV), run_report CLI (Phase 10)
+│   ├── analytics\               ✅ reports (registry, validation, read-only run, CSV), run_report CLI (Phase 10)
+│   └── pipeline\                ✅ run_pipeline: the full pipeline in one command (Phase 11)
 ├── tests\                       ✅ unit\ (no DB) and integration\ (dedicated *_test DB only)
 ├── config\                      # non-secret config files, if ever needed
-├── scripts\                     # one-off utilities (e.g. batch file splitter)
-├── logs\                        ✅ rotating log files: extract_stage.log, load_warehouse.log, reconcile_warehouse.log, accept_quality_baseline.log, run_report.log (git-ignored)
+├── scripts\                     ✅ run_pipeline.ps1, backup_database.ps1, verify_restore.ps1 (Phase 11)
+├── logs\                        ✅ rotating log files per command (init_db, check_connection, verify_schema, extract_stage, load_warehouse,
+│                                   reconcile_warehouse, accept_quality_baseline, run_report, pipeline, backup, verify_restore, check_test_database),
+│                                   pipeline_runs.jsonl, run_pipeline_ps.log (git-ignored)
+├── backups\                     ✅ <db>_YYYYMMDD_HHMMSS.dump + .sha256 + .json, newest 7 valid kept (git-ignored)
+├── reports\                     ✅ report exports; pipeline exports in reports\<run_id>\ (git-ignored)
 └── .venv\                       # created on each machine; never copied (git-ignored)
 ```
 
@@ -286,3 +305,33 @@ Statistics are refreshed with `SKIP_LOCKED`, so a refresh never waits for anothe
 ## 8. Analytics (Phase 10)
 
 The analytics layer reads only the star schema (`warehouse.fact_sales` and its five dimensions), through 23 SELECT-only files in `sql/analytics/`. Each file declares its report name, requirements, grain, parameters and filter mode in a machine-checked header. `src/analytics/reports.py` is the only entry point: it looks a report up in its registry, validates `date_from`, `date_to` and `top_n`, binds them as parameters, runs the file in a `REPEATABLE READ READ ONLY` transaction that is rolled back, and exports CSV with the standard library. Nothing in Phases 1–9 changed: no measure, check, lock, table or fingerprint. Definitions, the report catalogue, tests and cloud benchmarks: [analytics.md](analytics.md).
+
+---
+
+## 9. Pipeline Orchestration and Operations (Phase 11)
+
+Phase 11 adds orchestration and operational safety around the existing components without changing any of them: no measure, check, lock, table, fingerprint or command exit code changed.
+
+```mermaid
+flowchart LR
+    S1[1. connection<br/>check_connection] --> S2[2. schema<br/>verify_schema checks]
+    S2 --> S3[3. extract<br/>run_extract]
+    S3 -->|SUCCESS or SKIPPED| S4[4. load<br/>run_load]
+    S4 -->|LOADED or NOTHING| S5[5. reconcile<br/>H01-H14 read-only]
+    S5 -->|--record only| S6[6. record<br/>record_run]
+    S5 -->|passed, --report only| S7[7. reports<br/>reports/run_id/]
+    S6 --> S7
+    S7 --> S8[8. summary<br/>pipeline.log, pipeline_runs.jsonl]
+    S1 & S2 & S3 & S4 & S5 -.->|blocking failure| X[stop with exit 1-10]
+```
+
+| Component | Responsibility | Writes |
+|---|---|---|
+| `src/pipeline/run_pipeline.py` | Runs the stages in order, stops at the first blocking failure, maps each outcome to one documented exit code (0–10), logs a summary with run, batch, load and quality-run IDs | What the reused stages write; `logs\pipeline.log`, `logs\pipeline_runs.jsonl`, `reports\<run_id>\` |
+| `scripts\run_pipeline.ps1` | Task Scheduler entry point: project root, `.venv`, arguments passed through, exact exit code | `logs\run_pipeline_ps.log` |
+| `src/database/backup.py` (+ `scripts\backup_database.ps1`) | `pg_dump -Fc` (inside the Docker container by default), validation, SHA-256 sidecar, evidence, retention of 7 valid backups | `backups\` only |
+| `src/database/verify_restore.py` (+ `scripts\verify_restore.ps1`) | Restore into a new `*_test` database, schema/reconciliation/KPI checks, comparison with the evidence; separate guarded `drop` | The new restore database only |
+| `src/database/check_test_database.py` | Read-only health check of the test database | Nothing |
+| `.github/workflows/ci.yml` | Lint and tests against a throwaway PostgreSQL 17 service | Nothing outside the CI job |
+
+Design rules: the pipeline never initialises or upgrades the database (`init_db` stays a deliberate step), never records a quality run without `--record`, never accepts an H14 baseline, never uses `--force` or `--reprocess`, and exports only registered reports. "No new data" (`SKIPPED`, `NOTHING`) is success, and reconciliation still runs. Operating instructions: [operations.md](operations.md).

@@ -31,6 +31,11 @@ VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 # Plain PostgreSQL identifiers only: letters, digits, underscore; max 63 chars.
 _IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
+# Phase 11 (G13): a test database name ends with "_test", has something before
+# the suffix, and is never the main database (DB_NAME).
+TEST_DATABASE_SUFFIX = "_test"
+RESERVED_DATABASE_NAMES = frozenset({"postgres", "template0", "template1"})
+
 
 class ConfigurationError(ValueError):
     """Raised when required settings are missing or invalid."""
@@ -92,6 +97,30 @@ def validate_identifier(value: str, setting_name: str) -> str:
     return value
 
 
+def validate_test_database_name(name: str, setting_name: str, production_name: str | None = None) -> str:
+    """Ensure ``name`` is safe to use as a dedicated test database (Phase 11, G13).
+
+    The name must be a plain identifier, end with ``_test`` (with at least one
+    character before it), not be a reserved database and never equal the main
+    database ``production_name`` (compared case-insensitively). Raises
+    :class:`ConfigurationError`; nothing is connected or changed.
+    """
+    validate_identifier(name, setting_name)
+    if not name.endswith(TEST_DATABASE_SUFFIX) or len(name) <= len(TEST_DATABASE_SUFFIX):
+        raise ConfigurationError(
+            f"{setting_name}={name!r} is not a dedicated test database: the name must end with "
+            f"'{TEST_DATABASE_SUFFIX}' (for example sales_warehouse_test)."
+        )
+    if name.lower() in RESERVED_DATABASE_NAMES:
+        raise ConfigurationError(f"{setting_name}={name!r} is a reserved PostgreSQL database.")
+    if production_name is not None and name.lower() == production_name.strip().lower():
+        raise ConfigurationError(
+            f"{setting_name}={name!r} is the same database as DB_NAME. The test database must be a "
+            "separate database; refusing to continue so the main database can never be used by mistake."
+        )
+    return name
+
+
 def _environment(env_file: Path | None, environ: Mapping[str, str] | None) -> Mapping[str, str]:
     """Return the variable source, loading ``env_file`` into os.environ if needed."""
     if environ is not None:
@@ -137,6 +166,10 @@ def load_database_config(
         environ: Explicit variable mapping. When given, neither the process
             environment nor ``env_file`` is read (useful for tests).
 
+    For the test prefix the database name is also checked with
+    :func:`validate_test_database_name` against ``DB_NAME`` (Phase 11, G13), so
+    every ``--test`` command refuses an unsafe test database before connecting.
+
     Raises:
         ConfigurationError: If any required variable is missing or any value
             is invalid. All missing variables are reported together.
@@ -157,10 +190,14 @@ def load_database_config(
             f"{prefix}SSLMODE={sslmode!r} is invalid. Use one of: {', '.join(sorted(VALID_SSL_MODES))}."
         )
 
+    dbname = validate_identifier(_get(env, prefix + "NAME"), prefix + "NAME")  # type: ignore[arg-type]
+    if prefix == TEST_PREFIX:
+        validate_test_database_name(dbname, prefix + "NAME", _get(env, DEFAULT_PREFIX + "NAME"))
+
     return DatabaseConfig(
         host=_get(env, prefix + "HOST"),  # type: ignore[arg-type]
         port=_parse_int(_get(env, prefix + "PORT"), prefix + "PORT", 5432, 1, 65535),
-        dbname=validate_identifier(_get(env, prefix + "NAME"), prefix + "NAME"),  # type: ignore[arg-type]
+        dbname=dbname,
         user=_get(env, prefix + "USER"),  # type: ignore[arg-type]
         password=env.get(prefix + "PASSWORD") or None,
         sslmode=sslmode,

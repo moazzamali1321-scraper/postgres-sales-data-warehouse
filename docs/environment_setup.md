@@ -1,12 +1,14 @@
 # Environment Setup
 
-**Phase:** 2 – Environment & Database Setup
-**Last verified:** 2026-12-24. Cloud: by Claude. Local Windows 11: by you (results reported back)
+**Phase:** 2 – Environment & Database Setup; updated through Phase 11.
+**Environments:** the cloud development environment (Linux) and the local Windows 11 machine. Results are reported separately for each.
 
-This guide has two separate parts:
+This guide has two parts:
 
-- **[Part A – Cloud development environment](#part-a--cloud-development-environment)**: where the code was built and tested by Claude. Results there are **cloud results only**.
-- **[Part B – Local Windows 11 setup](#part-b--local-windows-11-setup)**: the steps **you** run on your PC. ✅ **Completed and verified on Windows 11 on 2026-12-24** (see [Verified local configuration](#verified-local-configuration)).
+- **[Part A – Cloud development environment](#part-a--cloud-development-environment)**: where the code is developed and the automated tests are run first. Results there are **cloud results only**.
+- **[Part B – Local Windows 11 setup](#part-b--local-windows-11-setup)**: installing and running the project on Windows 11 with PostgreSQL 17 in Docker. First completed and verified on 2026-12-24 (see [Verified local configuration](#verified-local-configuration)).
+
+Day-to-day operation (pipeline, scheduling, exit codes, recovery, backup, restore, CI) is in [operations.md](operations.md).
 
 ---
 
@@ -14,11 +16,12 @@ This guide has two separate parts:
 
 | Software | Version | Needed for | Notes |
 |---|---|---|---|
-| Python | **3.13** | All project code | Already installed on your PC (`py -3.13`) |
+| Python | **3.13** | All project code | `py -3.13` on Windows |
 | PostgreSQL server | **15 or later** (17.12 verified locally; 16.16 verified in the cloud) | The warehouse | 14 reached end of community support on 12 Nov 2026. For a *new* install, 18.x is recommended. See [§3](#3-postgresql-options-windows) |
-| Git | any 2.x | Version control | Already installed on your PC |
-| `psql` client | optional | Running the `.sql` setup scripts directly | Not required: `python -m src.database.init_db` does the same job |
-| Python packages | see [`requirements.txt`](../requirements.txt) | – | psycopg 3.3.11 (binary, bundles libpq 18.7), python-dotenv 1.2.4, pandas 3.1.2, pytest 9.2.0 |
+| Git | any 2.x | Version control | – |
+| Docker Desktop | current | Runs PostgreSQL 17 (container `sales-warehouse-db`); its client tools are used for backups | Optional if another PostgreSQL 15+ server is used |
+| `psql` client | optional | Ad-hoc queries | Not required: `python -m src.database.init_db` applies every SQL script |
+| Python packages | [`requirements.txt`](../requirements.txt) (runtime), [`requirements-dev.txt`](../requirements-dev.txt) (development) | – | Runtime: psycopg 3.3.11 (binary, bundles libpq), python-dotenv 1.2.4. Development adds pytest 9.2.0, pandas 3.1.2, ruff 0.17.8 |
 
 `psycopg[binary]` includes its own PostgreSQL client library, so **no PostgreSQL client install is needed on Windows** for the Python code.
 
@@ -26,7 +29,7 @@ This guide has two separate parts:
 
 ## Part A – Cloud Development Environment
 
-Used by Claude to develop and test. It is completely separate from your PC; nothing here is copied to Windows except the source files.
+Used to develop and test. It is completely separate from the Windows machine; nothing is copied to Windows except the source files.
 
 | Item | Value (verified 2026-12-24) |
 |---|---|
@@ -44,11 +47,11 @@ Cloud test results are recorded in [PROJECT_PROGRESS.md](../PROJECT_PROGRESS.md)
 ## Part B – Local Windows 11 Setup
 
 > All commands are **Windows PowerShell**, run from `D:\postgres-sales-data-warehouse` unless stated otherwise.
-> Nothing below installs anything until you choose to run it.
+> Nothing below installs anything until it is run.
 
 ### Verified local configuration
 
-This is the setup actually in use on your PC, reported on 2026-12-24 after running Part B. Claude cannot run commands on this machine, so these are **your** results.
+This is the setup in use on the Windows machine, reported by the project owner on 2026-12-24 after running Part B and updated with later phases. The cloud environment cannot run commands on this machine, so these results are recorded as reported.
 
 | Item | Value |
 |---|---|
@@ -75,11 +78,14 @@ This is the setup actually in use on your PC, reported on 2026-12-24 after runni
 | Phase 4: same command again (identical file) | ✅ `SKIPPED` |
 | Phase 4 audit fixes: `init_db --test` + `verify_schema --test` | ✅ PASSED (reported 2026-12-26; the main database was not re-initialised after the fixes) |
 | Phase 4: full `pytest` suite | ✅ **389 passed** in 670.43 s (0:11:10) on `sales_warehouse_test`, Python 3.13.5, after the audit fixes (cloud: 373/373 twice before the fixes, 389/389 after them) |
-| Phase 5: local verification | ✅ **Verified** (confirmed by you on 2026-12-28; no local test count was provided, so none is recorded; cloud: 602/602 twice) |
+| Phase 5: local verification | ✅ **Verified** (confirmed by the project owner on 2026-12-28; no local test count was provided, so none is recorded; cloud: 602/602 twice) |
 | Phase 5: backup before the first production load | ✅ `backups\sales_warehouse_pre_phase5_20261227_104004.dump` (1,384,532 bytes) on the D drive |
 | Phase 5: first production load (main `sales_warehouse`, from `logs\load_warehouse.log`) | ✅ 2026-12-27: `--list` showed batch 1 `SUCCESS` (9,994 valid) not loaded; `load_warehouse` loaded batch 1 as load 1: **9,994 facts inserted**, L01–L10 all `PASS`; watermark batch 1, last order date 2017-12-30; a re-run reported *Nothing to load* |
-| Phase 6: local verification | ✅ **Verified** (confirmed by you on 2026-12-28: full test suite passed, `verify_schema` passed on the main database, H01–H09 passed with every baseline figure matching, working tree clean after commit `3d73ed6`; no local test count was provided, so none is recorded). Log evidence: `logs\reconcile_warehouse.log` (2026-12-28 09:47, main database, `--expect-baseline`: H01–H09 `PASS`, read-only) |
-| Phase 7: local verification | ✅ **Verified** (on 2026-12-28 you reported: `init_db --test` and `verify_schema --test` PASSED; full `pytest` suite 713 passed; the new regression test `test_view_watermark_matches_the_real_watermark_after_every_attempt` run separately, 1 passed (the 714-test suite was not run locally in one go); ruff PASSED; `git diff --check` no whitespace errors (only LF/CRLF warnings); on the main database `init_db` and `verify_schema` PASSED and `reconcile_warehouse --expect-baseline` H01–H09 all `PASS` with every original baseline figure matching). Cloud: 714/714, twice (§8). Phase 7 is not committed yet |
+| Phase 6: local verification | ✅ **Verified** (confirmed by the project owner on 2026-12-28: full test suite passed, `verify_schema` passed on the main database, H01–H09 passed with every baseline figure matching, working tree clean after commit `3d73ed6`; no local test count was provided, so none is recorded). Log evidence: `logs\reconcile_warehouse.log` (2026-12-28 09:47, main database, `--expect-baseline`: H01–H09 `PASS`, read-only) |
+| Phase 7: local verification | ✅ **Verified** (on 2026-12-28 the project owner reported: `init_db --test` and `verify_schema --test` PASSED; full `pytest` suite 713 passed; the new regression test `test_view_watermark_matches_the_real_watermark_after_every_attempt` run separately, 1 passed (the 714-test suite was not run locally in one go); ruff PASSED; `git diff --check` no whitespace errors (only LF/CRLF warnings); on the main database `init_db` and `verify_schema` PASSED and `reconcile_warehouse --expect-baseline` H01–H09 all `PASS` with every original baseline figure matching). Cloud: 714/714, twice. Phase 7 was committed later (`752b538`) |
+| Phases 8–9: local verification | ✅ **Verified** (2026-12-30): `init_db`/`verify_schema` PASSED on the test and main databases; 932 passed twice; ruff passed; `git diff --check` clean; production reconciliation `--expect-baseline` 14/14 PASS, H14 `no_trusted_baseline`; committed `6d5d279` |
+| Phase 10: local verification | ✅ **Verified**: 1,176 tests passed (as reported); committed `9d8eb1b` |
+| Phase 11: local verification | ✅ Verified (Windows 11): 916 unit tests passed; 415 integration tests passed, 7 skipped; real Docker restore test passed separately; Ruff passed; pipeline dry-run passed; PowerShell scripts syntax-checked |
 
 **Daily use with this setup:**
 
@@ -88,13 +94,14 @@ cd D:\postgres-sales-data-warehouse
 docker start sales-warehouse-db          # if it is not already running
 .\.venv\Scripts\Activate.ps1
 python -m src.database.check_connection  # expect: Connection check PASSED
-python -m src.database.verify_schema     # expect: Schema verification PASSED + ETL objects PASSED + Load objects PASSED
-python -m src.etl.extract_stage          # Phase 4: stage the raw CSV (an identical re-run is SKIPPED)
-python -m src.etl.load_warehouse --list  # Phase 5: read-only status of batches, loads and the watermark
-python -m src.etl.load_warehouse         # Phase 5: load pending SUCCESS batches (back up first, §6.2)
-python -m src.etl.reconcile_warehouse    # Phase 6: read-only full-history reconciliation (§6.3)
-# Phase 7: read-only incremental-load history (§6.4), e.g. in psql:
-#   SELECT * FROM audit.v_incremental_load_audit ORDER BY batch_id, load_id;
+python -m src.database.verify_schema     # expect: Schema verification PASSED
+python -m src.pipeline.run_pipeline --dry-run          # Phase 11: the plan, nothing executed
+python -m src.pipeline.run_pipeline --expect-baseline  # Phase 11: extract, load, reconcile in one command
+# or step by step:
+python -m src.etl.extract_stage          # stage the raw CSV (an identical re-run is SKIPPED)
+python -m src.etl.load_warehouse --list  # read-only status of batches, loads and the watermark
+python -m src.etl.load_warehouse         # load pending SUCCESS batches (back up first: operations.md §17)
+python -m src.etl.reconcile_warehouse    # read-only full-history reconciliation (§6.3)
 # ... work ...
 docker stop sales-warehouse-db           # optional, frees RAM
 ```
@@ -197,15 +204,15 @@ py -0p
 git --version
 ```
 
-**Please send me the output.** It tells us whether the existing PostgreSQL 17 can be reused, which would mean no installation.
+The output shows whether an existing PostgreSQL 15+ server can be reused, which would mean no installation.
 
 ### 3. PostgreSQL Options (Windows)
 
 | | **A. Docker Desktop** | **B. Native, portable on D** | **C. WSL 2 Ubuntu** |
 |---|---|---|---|
-| Already installed | ✅ Docker Desktop (data disk already on `D:\DockerDesktopData`) | ❌ needs a download | ✅ Ubuntu (disk on `D:\WSL\Ubuntu`), but no PostgreSQL confirmed |
+| Already installed (verified machine) | ✅ Docker Desktop (data disk already on `D:\DockerDesktopData`) | ❌ needs a download | ✅ Ubuntu (disk on `D:\WSL\Ubuntu`), but no PostgreSQL confirmed |
 | New software | Only the `postgres:18-alpine` image | PostgreSQL binaries (zip, no installer) | `apt install postgresql` **inside** Ubuntu |
-| Data location | Docker volume inside Docker's disk on D | Any D folder you choose | Inside the Ubuntu disk on D |
+| Data location | Docker volume inside Docker's disk on D | Any chosen D folder | Inside the Ubuntu disk on D |
 | C-drive impact | None new | None (no installer, no service) | None new |
 | RAM use | **Highest**: Docker Desktop runs a Linux VM | **Lowest**: one PostgreSQL process | Medium: the WSL VM runs |
 | Setup effort | **Lowest**: one command | Medium: a few commands | Medium |
@@ -214,12 +221,10 @@ git --version
 
 #### Recommendation
 
-1. **Run Step 0 first.** If it finds an existing PostgreSQL **15+** (a container, service or WSL server), **reuse it**. That needs no installation. *(This is what happened on your PC: the existing PostgreSQL 17.12 container was reused.)*
-2. Otherwise use **Option A (Docker)**. It is the simplest: Docker Desktop is already installed, its storage is already on D, it is one command, and it is cleanly removable. Stop the container (and Docker Desktop) when you're not working to free RAM.
-3. If Docker Desktop makes your PC too slow, use **Option B (native portable)**. It uses the least RAM.
-4. Option C is not recommended: it modifies your WSL distro and offers no advantage over A or B here.
-
-**Nothing will be installed without your approval.** Tell me which option you choose.
+1. **Run Step 0 first.** If it finds an existing PostgreSQL **15+** (a container, service or WSL server), **reuse it**. That needs no installation. *(On the verified machine the existing PostgreSQL 17.12 container `sales-warehouse-db` was reused.)*
+2. Otherwise use **Option A (Docker)**. It is the simplest: Docker Desktop is already installed, its storage is already on D, it is one command, and it is cleanly removable. Stopping the container (and Docker Desktop) when it is not needed frees RAM.
+3. If Docker Desktop makes the PC too slow, use **Option B (native portable)**. It uses the least RAM.
+4. Option C is not recommended: it modifies the WSL distribution and offers no advantage over A or B here.
 
 #### Option A – Docker Desktop (recommended if no existing server)
 
@@ -229,23 +234,24 @@ $secure = Read-Host "Choose a PostgreSQL password" -AsSecureString
 $plain  = [System.Net.NetworkCredential]::new('', $secure).Password
 
 # 2. Create and start the container (localhost-only port binding)
-docker run -d --name sales-warehouse-pg `
+docker run -d --name sales-warehouse-db `
   -e POSTGRES_PASSWORD=$plain `
-  -p 127.0.0.1:5432:5432 `
-  -v sales_warehouse_pgdata:/var/lib/postgresql `
-  postgres:18-alpine
+  -p 127.0.0.1:5433:5432 `
+  -v sales_warehouse_pgdata:/var/lib/postgresql/data `
+  postgres:17
 
 Remove-Variable plain, secure
 
 # 3. Check it is running
-docker ps --filter name=sales-warehouse-pg
-docker exec sales-warehouse-pg psql -U postgres -c "SELECT version();"
+docker ps --filter name=sales-warehouse-db
+docker exec sales-warehouse-db psql -U postgres -c "SELECT version();"
 ```
 
-- **Volume path:** from PostgreSQL 18, the official image expects the volume at `/var/lib/postgresql`, **not** `/var/lib/postgresql/data` as in older guides.
-- **Daily use:** `docker start sales-warehouse-pg` / `docker stop sales-warehouse-pg`
-- **Port already in use?** Use `-p 127.0.0.1:5433:5432` and set `DB_PORT=5433` in `.env`.
-- The password is visible to anyone who can run `docker inspect` on your PC. That is acceptable for local development only.
+- The container name `sales-warehouse-db` is the default used by the backup tools and in the pipeline's hints (`--container` changes it for backups).
+- **Volume path:** PostgreSQL 17 images keep their data in `/var/lib/postgresql/data`; from PostgreSQL 18 the official image expects the volume at `/var/lib/postgresql`.
+- **Daily use:** `docker start sales-warehouse-db` / `docker stop sales-warehouse-db`.
+- **Port:** host port 5433 avoids a clash with another local PostgreSQL; set `DB_PORT=5433` in `.env`.
+- The password is visible to anyone who can run `docker inspect` on the PC. That is acceptable for local development only.
 
 #### Option B – Native portable PostgreSQL on D (lowest RAM)
 
@@ -257,7 +263,7 @@ docker exec sales-warehouse-pg psql -U postgres -c "SELECT version();"
 $pg = "D:\PostgreSQL\18\pgsql\bin"
 New-Item -ItemType Directory -Force D:\PostgreSQL\18\data, D:\PostgreSQL\18\logs | Out-Null
 
-# Creates the data directory; asks you for the 'postgres' superuser password
+# Creates the data directory; prompts for the 'postgres' superuser password
 & "$pg\initdb.exe" -D D:\PostgreSQL\18\data -U postgres -E UTF8 -A scram-sha-256 --pwprompt
 
 # Start / stop (no Windows service is installed)
@@ -269,7 +275,7 @@ By default the server listens on `localhost:5432` only.
 
 #### Option C – WSL 2 Ubuntu (not recommended)
 
-Inside Ubuntu: `sudo apt update && sudo apt install postgresql`, then set a password for the `postgres` role. WSL 2 forwards `localhost:5432` to Windows by default. This **modifies your WSL distro**, so it needs your explicit approval.
+Inside Ubuntu: `sudo apt update && sudo apt install postgresql`, then set a password for the `postgres` role. WSL 2 forwards `localhost:5432` to Windows by default. This **modifies the WSL distribution**.
 
 ### 4. Python Environment
 
@@ -287,15 +293,17 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt   # development: runtime pins + pytest, pandas, ruff
+# (a runtime-only installation needs just: python -m pip install -r requirements.txt)
 
 # Verify
 python --version            # expect 3.13.x
 pip check                   # expect "No broken requirements found."
 python -c "import psycopg, dotenv, pandas, pytest; print('imports OK, libpq', psycopg.pq.version())"
+python -m ruff --version
 ```
 
-`.venv\` and `.pip-cache\` are git-ignored. Do **not** copy a virtual environment from another machine; always create it on this PC.
+`.venv\` and `.pip-cache\` are git-ignored. Do **not** copy a virtual environment from another machine; always create it on the machine that runs it.
 
 **Compatibility check done:** Windows `cp313-win_amd64` wheels exist for every pinned package (download test in the cloud), so no compiler is needed.
 
@@ -306,7 +314,7 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
-Fill in the values for your server (Option A or B: `DB_USER=postgres` and the password you chose).
+Fill in the values for the server (Option A or B: `DB_USER=postgres` and the chosen password).
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
@@ -321,7 +329,7 @@ Fill in the values for your server (Option A or B: `DB_USER=postgres` and the pa
 | `DB_APPLICATION_NAME` | – | `sales_warehouse` | Shown in `pg_stat_activity` |
 | `DB_MAINTENANCE_DB` | – | `postgres` | Used only to create `DB_NAME` if it is missing |
 | `LOG_LEVEL` | – | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` |
-| `TEST_DB_*` | – | – | Same keys for the **test** database; `TEST_DB_NAME` must end with `_test` |
+| `TEST_DB_*` | – | – | Same keys for the **test** database. `TEST_DB_NAME` must be a valid identifier ending with `_test` and must differ from `DB_NAME`; otherwise every command fails before connecting (Phase 11) |
 
 Rules: `.env` is git-ignored and `.env.example` is tracked. Real environment variables override `.env`. Missing required values stop the program with a message that lists every missing variable.
 
@@ -341,35 +349,10 @@ This creates the `sales_warehouse` database (UTF-8) if it is missing, runs `sql/
 |---|---|
 | `--test` | Target the test database (`TEST_DB_*` settings) instead of `DB_*` |
 | `--schemas-only` | Phase 2 behaviour: schemas only, no warehouse, staging or audit tables |
+| `--log-file PATH` | Log file (default `logs\init_db.log`; Phase 11) |
 | `--skip-create-database` | Do not create the database (it must already exist) |
 
-**Method 2 – psql** (for example, the `psql` inside the Docker container):
-
-```powershell
-# Option A container: pipe the scripts in through docker exec
-Get-Content sql\setup\01_create_database.sql | docker exec -i sales-warehouse-pg psql -U postgres -d postgres -v ON_ERROR_STOP=1
-Get-Content sql\setup\02_create_schemas.sql  | docker exec -i sales-warehouse-pg psql -U postgres -d sales_warehouse -v ON_ERROR_STOP=1
-
-# Option B native: use the bundled psql
-& D:\PostgreSQL\18\pgsql\bin\psql.exe -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f sql\setup\01_create_database.sql
-& D:\PostgreSQL\18\pgsql\bin\psql.exe -h localhost -U postgres -d sales_warehouse -v ON_ERROR_STOP=1 -f sql\setup\02_create_schemas.sql
-
-# Phase 3 warehouse DDL, in order (your container is sales-warehouse-db)
-Get-ChildItem sql\ddl\warehouse\*.sql | Sort-Object Name | ForEach-Object {
-  Get-Content $_.FullName | docker exec -i sales-warehouse-db psql -U postgres -d sales_warehouse -v ON_ERROR_STOP=1
-}
-
-# Phase 4 audit and staging DDL: this exact order (foreign keys depend on it)
-'audit\01_batch_log.sql','staging\01_stg_sales_raw.sql','staging\02_v_stg_sales_raw_fields.sql',
-'staging\03_stg_sales_clean.sql','audit\02_rejected_rows.sql','audit\03_dq_results.sql' | ForEach-Object {
-  Get-Content "sql\ddl\$_" | docker exec -i sales-warehouse-db psql -U postgres -d sales_warehouse -v ON_ERROR_STOP=1
-}
-
-# Phase 5 load DDL, after the Phase 4 scripts, in this order
-'load\01_load_log.sql','load\02_load_check_results.sql','load\03_watermark.sql','load\04_fact_sales_batch_fk.sql' | ForEach-Object {
-  Get-Content "sql\ddl\$_" | docker exec -i sales-warehouse-db psql -U postgres -d sales_warehouse -v ON_ERROR_STOP=1
-}
-```
+The SQL scripts are plain PostgreSQL and could be applied by hand with `psql`, but `init_db` is the supported method: it applies every group (setup, warehouse, staging and audit, load, quality) in the required order, is idempotent, and is the upgrade path for an existing database. The scripts it applies:
 
 | Script | Creates | Re-run behaviour |
 |---|---|---|
@@ -382,7 +365,7 @@ Get-ChildItem sql\ddl\warehouse\*.sql | Sort-Object Name | ForEach-Object {
 | `sql/ddl/audit/*.sql`, `sql/ddl/staging/*.sql` (Phase 4) | `batch_log`, `rejected_rows`, `dq_results`, `stg_sales_raw`, `stg_sales_clean`, the typed view and 3 parse functions | `CREATE TABLE/INDEX IF NOT EXISTS`, `CREATE OR REPLACE VIEW/FUNCTION` |
 | `sql/ddl/load/*.sql` (Phase 5) | `load_log`, `load_check_results`, `watermark`, FK `fk_fact_sales_batch` | `CREATE TABLE/INDEX IF NOT EXISTS`; the FK is added only if missing, then validated (no-op when valid) |
 
-**Minimum PostgreSQL version from Phase 4: 15** (`UNIQUE NULLS NOT DISTINCT` on `audit.rejected_rows`). Your 17.12 qualifies.
+**Minimum PostgreSQL version from Phase 4: 15** (`UNIQUE NULLS NOT DISTINCT` on `audit.rejected_rows`). The verified local server, 17.12, qualifies.
 
 #### 6.1 Extraction and staging (Phase 4)
 
@@ -444,20 +427,13 @@ Results: `warehouse.*` (dimensions and `fact_sales`), `audit.load_log`, `audit.l
 
 **Expected result of the first load of the real file** (cloud): 9,994 facts inserted; 793 customers, 1,894 products, 632 locations and 4 ship modes added (794 / 1,895 / 633 / 5 rows with the Unknown members); sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, 5,009 orders; all 10 checks `PASS`; watermark `last_order_date` 2017-12-30.
 
-**Before the first production load: back up the main database to the D drive.** The load commits into `sales_warehouse`; a backup lets you return to the pre-load state.
+**Back up the main database before a production load.** Since Phase 11 this is one command that validates, checksums and rotates the backup ([operations.md §17](operations.md#17-backup)):
 
 ```powershell
-New-Item -ItemType Directory -Force D:\postgres-sales-data-warehouse\backups | Out-Null
-$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
-$name  = "sales_warehouse_pre_phase5_$stamp.dump"
-docker exec sales-warehouse-db pg_dump -U postgres -d sales_warehouse -Fc -f /tmp/$name
-docker exec sales-warehouse-db pg_restore --list /tmp/$name | Select-Object -First 15   # readable? (changes nothing)
-docker cp sales-warehouse-db:/tmp/$name D:\postgres-sales-data-warehouse\backups\$name
-docker exec sales-warehouse-db rm /tmp/$name                                            # the temporary copy only
-Get-Item D:\postgres-sales-data-warehouse\backups\$name                                  # size > 0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\backup_database.ps1
 ```
 
-The dump file stays on the D drive (`backups\`, git-ignored). Restoring it would replace the database contents, so treat a restore as a separate, deliberate decision.
+The backup taken before the first production load on 2026-12-27 (`backups\sales_warehouse_pre_phase5_20261227_104004.dump`) was made by hand with `pg_dump -Fc` before these tools existed; it has no checksum sidecar, so restore verification refuses it, and retention never deletes it. A restore is proven only by [restore verification](operations.md#18-restore-verification) into a separate `*_test` database.
 
 #### 6.3 Full-history reconciliation (Phase 6)
 
@@ -477,7 +453,7 @@ python -m src.etl.reconcile_warehouse --test             # same, against sales_w
 | 3 | A check failed (missing or extra facts, wrong values, wrong lineage, a stale fact, a broken reference, a broken identity or, with `--expect-baseline`, a baseline difference); see the details in the log |
 | 4 | Unexpected error, for example the load tables are missing (run `init_db` first) |
 
-**Expected result on your main database** (it holds exactly the full raw file): with `--expect-baseline`, H01–H09 all `PASS`; H08 shows 9,994 facts, 5,009 orders, sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, gross 2,863,935.04, discount 566,734.1797, cost 2,010,803.8386, average order value 458.61. On the test database use it without `--expect-baseline`. Log file: `logs\reconcile_warehouse.log`. Checks: [etl_strategy.md](etl_strategy.md) §9.3.
+**Expected result on the main database** (it holds exactly the full raw file): with `--expect-baseline`, H01–H09 all `PASS`; H08 shows 9,994 facts, 5,009 orders, sales 2,297,200.8603, profit 286,397.0217, quantity 37,873, gross 2,863,935.04, discount 566,734.1797, cost 2,010,803.8386, average order value 458.61. On the test database use it without `--expect-baseline`. Log file: `logs\reconcile_warehouse.log`. Checks: [etl_strategy.md](etl_strategy.md) §9.3.
 
 Phase 6 also adds the view `warehouse.v_fact_sales_measures` (unit prices, nothing stored). `python -m src.database.init_db` creates it; existing tables and data are not changed.
 
@@ -494,7 +470,7 @@ WHERE source_name = 'superstore'
 ORDER BY batch_id, load_id;
 ```
 
-On your main database the load of 2026-12-27 (load 1) was finalised before Phase 7, so its `load_finished_at` is empty (the stored value is earlier than `started_at`); every load after Phase 7 shows its completion time, and `started_at ≤ watermark.updated_at ≤ finished_at` holds for it. Change detection and its limits (deletions are not detected): [etl_strategy.md](etl_strategy.md) §7.3.
+On the main database the load of 2026-12-27 (load 1) was finalised before Phase 7, so its `load_finished_at` is empty (the stored value is earlier than `started_at`); every load after Phase 7 shows its completion time, and `started_at ≤ watermark.updated_at ≤ finished_at` holds for it. Change detection and its limits (deletions are not detected): [etl_strategy.md](etl_strategy.md) §7.3.
 
 **Known limitation:** `CREATE TABLE IF NOT EXISTS` does not change an existing table whose definition differs. `verify_schema` (§7.1) detects such drift. Future structural changes will ship as new numbered `ALTER` scripts.
 
@@ -504,7 +480,7 @@ On your main database the load of 2026-12-27 (load 1) was finalised before Phase
 python -m src.database.check_connection
 ```
 
-It loads `.env`, connects, runs `SELECT version();` and `SELECT current_database();`, checks the three schemas, and closes the connection. The password is never printed.
+It loads `.env`, connects, runs `SELECT version();` and `SELECT current_database();`, checks the three schemas, and closes the connection. The password is never printed. `--log-file PATH` sets the log file (default `logs\check_connection.log`; Phase 11).
 
 | Exit code | Meaning |
 |---|---|
@@ -533,7 +509,7 @@ Read-only. It compares the live `warehouse` schema with `src/database/schema_spe
 - (Phase 5) the 3 load tables with 15 constraints, 5 foreign keys (including the validated `fk_fact_sales_batch`) and 2 indexes (`Load objects PASSED`);
 - (Phase 7) the view `audit.v_incremental_load_audit` and its columns (the load line then ends with `1 view(s)`).
 
-It then prints the row count per table.
+It then prints the row count per table. `--log-file PATH` sets the log file (default `logs\verify_schema.log`; Phase 11).
 
 | Exit code | Meaning |
 |---|---|
@@ -547,54 +523,53 @@ It then prints the row count per table.
 
 ```powershell
 # Unit tests only: no database needed
-pytest -m "not integration"
+python -m pytest tests\unit
 
 # Full suite: first add a dedicated TEST database to .env
 #   TEST_DB_HOST=localhost
-#   TEST_DB_PORT=5432
+#   TEST_DB_PORT=5433
 #   TEST_DB_NAME=sales_warehouse_test
 #   TEST_DB_USER=postgres
-#   TEST_DB_PASSWORD=<your password>
-pytest -v
+#   TEST_DB_PASSWORD=<password>
+python -m src.database.check_test_database     # optional, read-only: leftovers, state, real-file readiness
+python -m pytest
+python -m ruff check --select E,F,W,I,B,UP --line-length 120 .
 ```
 
-- Integration tests are **skipped** unless `TEST_DB_NAME` is set.
-- They **refuse to run** if `TEST_DB_NAME` does not end in `_test`, so they can never touch `sales_warehouse`.
-- They create the test database, schemas, warehouse, staging and audit tables if missing, and never drop anything.
-- Row-level tests (constraint and generated-column behaviour) run inside transactions that are **rolled back**, so the test database keeps only the seed data.
-- Phase 4 extraction tests must commit. Every batch they create is recorded the moment its `RUNNING` row exists, and at the end of the session `tests/integration/cleanup.py` removes **only those batches** (and, since Phase 5, their load rows and facts first), after three checks: the configured name ends with `_test`, it is not `DB_NAME`, and the live `current_database()` ends with `_test`. This is the only code in the project that removes rows; it is never used by `src/`.
-- Phase 7 test T7 splits the real raw file into 14 batch files inside the test's own temporary folder (only read from `data\raw\`; nothing is added to the repository).
-- Phase 5 load tests use a unique source name per test (`t5_…`) and, behind the same three checks, remove after each test the loads, facts and test-source watermarks they created, plus dimension rows created during the test that no fact references (never the Unknown members). Concurrency tests use threads and `pg_terminate_backend` on their own connections.
-- Temporary test files go to `.pytest_tmp\` inside the project (git-ignored), not to the C drive.
-- The full extraction tests need `data\raw\superstore_raw.csv`; without it those tests are skipped.
+- Integration tests run **only** against `TEST_DB_*`. The session refuses to start unless `TEST_DB_NAME` ends with `_test`, is a valid identifier and differs from `DB_NAME`, so the main database can never be reached.
+- They create the test database and every schema object if missing (`init_db`), and never drop the test database. Short-lived `p11s_*_test` scratch databases are created and dropped by the Phase 11 pipeline and restore tests, behind the same name guards.
+- Row-level tests run inside transactions that are rolled back. Extraction and load tests commit, and remove exactly the rows they created afterwards (`tests/integration/cleanup.py`, guarded by three checks: the configured name ends with `_test`, it is not `DB_NAME`, and the live `current_database()` ends with `_test`). No `src/` code imports it.
+- Load tests use a unique source name per test (`t5_…`). Phase 7 test T7 splits the real file into 14 batch files inside the test's temporary folder.
+- Temporary test files go to `.pytest_tmp\` inside the project (git-ignored).
+- **Real file:** tests that need `data\raw\superstore_raw.csv` carry the `needs_real_file` marker and are **skipped only when the file is absent**, with a reason. A present file with a wrong checksum is not skipped: its checksum test fails. Every synthetic test always runs.
+- The restore tests need `pg_dump`/`pg_restore` on PATH that are not older than the server; otherwise they skip with a reason (set `SALES_DWH_TEST_DOCKER_CONTAINER=sales-warehouse-db` to run the Docker-mode restore test through the container instead).
+- Test database reset procedure: [operations.md §19](operations.md#19-test-database-health-and-reset).
 
-**Expected counts (Phase 7; cloud verification on 2026-12-28):**
-
-| Command | Expected result |
-|---|---|
-| `pytest -m "not integration"` | 517 passed, 197 deselected |
-| `pytest -v` without `TEST_DB_NAME` | 518 passed, 196 skipped (one integration-folder test needs no database) |
-| `pytest -v` with `TEST_DB_NAME=sales_warehouse_test` | **714 passed** (1–4 minutes in the cloud; expect longer on your PC) |
-
-On your PC (reported on 2026-12-28) the full suite gave **713 passed**, and `test_view_watermark_matches_the_real_watermark_after_every_attempt`, run separately, gave **1 passed**. The full 714-test suite has not been run locally in one go.
+Test counts per phase (cloud and local) are recorded in [PROJECT_PROGRESS.md](../PROJECT_PROGRESS.md).
 
 ### 9. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `py -3.13` not found | Python launcher missing a version | `py -0p` to list versions; install 3.13 only with approval |
+| `py -3.13` not found | Python launcher missing a version | `py -0p` to list versions; install Python 3.13 |
 | `Activate.ps1 cannot be loaded because running scripts is disabled` | PowerShell execution policy | `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` (this window only), or call `.\.venv\Scripts\python.exe` directly |
 | `Missing required database setting(s): …` | `.env` missing or incomplete | `Copy-Item .env.example .env` and fill it in |
-| `Connection refused` / `Is the server running` | Server not started or wrong port | `docker start sales-warehouse-pg` or `pg_ctl … start`; check `DB_PORT` |
+| `Connection refused` / `Is the server running` | Server not started or wrong port | `docker start sales-warehouse-db` or `pg_ctl … start`; check `DB_PORT` |
 | `password authentication failed` | Wrong `DB_USER` or `DB_PASSWORD` | Correct `.env` |
 | `database "sales_warehouse" does not exist` | Not created yet | `python -m src.database.init_db` |
 | `timeout expired` | Host unreachable or firewall | Check `DB_HOST`; raise `DB_CONNECT_TIMEOUT` |
 | SSL errors | Server without SSL plus a strict `DB_SSLMODE` | Use `DB_SSLMODE=prefer` or `disable` for localhost |
 | Port 5432 already in use | Another PostgreSQL is running | Reuse it, or map Docker to 5433 and set `DB_PORT=5433` |
 | Docker volume error mentioning `/var/lib/postgresql/data` | PostgreSQL 18 image layout change | Mount the volume at `/var/lib/postgresql` |
-| `Workspace unavailable … needs up to 17 GB` (Claude's local shell) | Low free disk space for Claude's desktop shell | Not needed: you run Part B yourself and share the output |
 | Integration tests all skipped | `TEST_DB_NAME` not set | Add the `TEST_DB_*` lines to `.env` |
-| `Refusing to run integration tests` | `TEST_DB_NAME` doesn't end in `_test` | Use `sales_warehouse_test` |
+| `Refusing to run integration tests` / `must end with '_test'` / `same database as DB_NAME` | Unsafe `TEST_DB_NAME` (Phase 11 guard) | Use `sales_warehouse_test`, different from `DB_NAME` |
+| Pipeline exit 2 with `docker start sales-warehouse-db` | The container is stopped | Start Docker Desktop and the container |
+| Pipeline exit 3 | Schema missing or outdated | `python -m src.database.init_db` (the pipeline never runs it) |
+| Pipeline exit 7 | Another extraction or load holds the lock | Re-run later; pending batches load on the next run |
+| Backup exit 3 with `docker not found` / `is not running` | Docker Desktop or the container is not running | Start them, or use `--mode local --pg-bin <folder>` |
+| `verify_restore` exit 4 | The restore target already exists | Inspect it, then `verify_restore drop --target <name> --confirm <name>` |
+| `verify_restore` exit 3 `checksum file missing` | Backup without a `.sha256` (e.g. made by hand) | Use a backup created by `backup_database.ps1` |
+| Real-file tests skipped | `data\raw\superstore_raw.csv` absent | Download it and verify the checksum (source_data.md §6) |
 | `verify_schema` reports `missing table warehouse.…` | Phase 3 DDL not applied yet | `python -m src.database.init_db` (or `--test` for the test database) |
 | `verify_schema` reports `missing table audit.…` / `staging.…` | Phase 4 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
 | `extract_stage` exits 3 with `F02 …` | `superstore_raw.csv.sha256` does not match the file (file changed or wrong copy) | Restore the original file; never edit the raw CSV |
@@ -613,14 +588,5 @@ On your PC (reported on 2026-12-28) the full suite gave **713 passed**, and `tes
 | `load_finished_at` is empty in `audit.v_incremental_load_audit` for an old successful load | The load was finalised before Phase 7, when the stored completion time was the transaction start | Expected; the raw value stays in `audit.load_log`. New loads show their completion time |
 | `verify_schema` reports `missing table audit.load_log` / `watermark` | Phase 5 DDL not applied yet | `python -m src.database.init_db` (or `--test`) |
 | `extract_stage` exits 4 with `UndefinedTable … audit.batch_log` | Phase 4 DDL not applied to this database | `python -m src.database.init_db` (or `--test`), then `verify_schema` |
-| `verify_schema` reports a type or constraint `MISMATCH` on an existing table | Table was created earlier with a different definition (`IF NOT EXISTS` doesn't alter it) | Report the output; a numbered `ALTER` script is the fix, never a manual drop |
+| `verify_schema` reports a type or constraint `MISMATCH` on an existing table | Table was created earlier with a different definition (`IF NOT EXISTS` doesn't alter it) | Keep the output; a numbered `ALTER` script is the fix, never a manual drop |
 | `cannot insert a non-DEFAULT value into column …` | Writing to an identity key or a generated measure | Omit that column; PostgreSQL fills it |
-
-### 10. What to Send Back After Running Part B
-
-1. The Step 0 discovery output
-2. The output of `pip check` and the import check
-3. The output of `python -m src.database.check_connection` and its exit code
-4. The `pytest -v` summary line
-
-Only after that will local results be recorded as passed in `PROJECT_PROGRESS.md`.

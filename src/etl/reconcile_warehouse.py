@@ -195,6 +195,14 @@ class ReconcileReport:
         return EXIT_OK if self.passed else EXIT_MISMATCH
 
 
+def h14_outcome(report: ReconcileReport) -> str:
+    """The H14 outcome of ``report`` (e.g. ``no_trusted_baseline``), or ``not_run`` / ``unknown`` (Phase 11, G6)."""
+    for result in report.results:
+        if result.code == "H14":
+            return str(result.details.get("outcome") or "unknown")
+    return "not_run"
+
+
 def _sql(code: str) -> str:
     return (RECONCILE_DIR / RECONCILE_CHECKS[code].script).read_text(encoding="utf-8")
 
@@ -271,11 +279,12 @@ def _log_report(report: ReconcileReport) -> None:
     if not report.wrote_nothing:
         logger.error("Read-only evidence failed: a transaction id was assigned")
     if report.passed:
-        logger.info("Reconciliation PASSED for source %r (%d checks; read-only, no transaction id assigned)",
-                    report.source_name, len(report.results))
+        logger.info("Reconciliation PASSED for source %r (%d checks; H14=%s; read-only, no transaction id assigned)",
+                    report.source_name, len(report.results), h14_outcome(report))
     else:
         failed = [r.code for r in report.results if r.failed]
-        logger.error("Reconciliation FAILED for source %r: %s", report.source_name, ", ".join(failed) or "read-only")
+        logger.error("Reconciliation FAILED for source %r: %s (H14=%s)", report.source_name,
+                     ", ".join(failed) or "read-only", h14_outcome(report))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -323,6 +332,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.record:
         return report.exit_code
     return _record(config, report)
+
+
+log_report = _log_report  # Phase 11: the pipeline logs a reconciliation exactly like this CLI
 
 
 def _log_traceback(exc: BaseException, config: DatabaseConfig) -> None:

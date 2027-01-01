@@ -1,0 +1,13 @@
+# PostgreSQL Sales Data Warehouse - development and test dependencies (Phase 11)
+# Install with: python -m pip install -r requirements-dev.txt   (includes the runtime pins)
+-r requirements.txt
+
+# Automated tests
+pytest==9.2.0
+
+# Independent reference calculations in the analytics tests (tests/integration/analytics_oracle.py)
+# and source profiling; not used by the pipeline itself
+pandas==3.1.2
+
+# Linting (configuration in pyproject.toml)
+ruff==0.17.8

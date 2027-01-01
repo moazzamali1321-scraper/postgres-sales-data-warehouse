@@ -1,7 +1,8 @@
-# PostgreSQL Sales Data Warehouse - Python dependencies
+# PostgreSQL Sales Data Warehouse - runtime Python dependencies
 # Target: Python 3.13 (Windows 11 and Linux)
 # Exact pins for reproducibility. Windows (cp313, win_amd64) wheels were confirmed
 # available for all packages on 2026-12-24. Purpose of each: docs/technology_stack.md
+# Development and test tools (pytest, pandas, ruff) are in requirements-dev.txt (Phase 11).
 
 # PostgreSQL driver: parameterised queries, transactions, streaming COPY.
 # The [binary] extra bundles libpq, so no local PostgreSQL client install is needed.
@@ -9,9 +10,3 @@ psycopg[binary]==3.3.11
 
 # Reads database credentials and settings from a git-ignored .env file
 python-dotenv==1.2.4
-
-# Source profiling and batch-file splitting (not used to move data into PostgreSQL)
-pandas==3.1.2
-
-# Automated tests
-pytest==9.2.0

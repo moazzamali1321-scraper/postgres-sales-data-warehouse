@@ -486,6 +486,7 @@ def _split_real_file(tmp_path) -> list[tuple[str, object, date]]:
     return parts
 
 
+@pytest.mark.needs_real_file  # Phase 11 (G8): skipped only when the real CSV is absent
 def test_t7_real_file_in_fourteen_incremental_batches(load_env, tmp_path):
     env = load_env
     parts = _split_real_file(tmp_path)

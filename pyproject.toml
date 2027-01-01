@@ -1,0 +1,9 @@
+# Tool configuration only (Phase 11). The project is run from source; it is not packaged.
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+extend-exclude = [".pytest_tmp", "data", "logs", "reports", "backups"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]

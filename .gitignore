@@ -8,6 +8,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .pip-cache/
 *.egg-info/
 
@@ -23,9 +24,10 @@ data/processed/
 logs/
 *.log
 
-# ---- Database backups ----
+# ---- Database backups (and their .sha256/.json sidecars inside backups/) ----
 backups/
 *.dump
+*.dump.partial
 *.backup
 
 # ---- Editors and OS ----

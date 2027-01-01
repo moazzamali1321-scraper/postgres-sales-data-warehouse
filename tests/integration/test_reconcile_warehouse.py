@@ -80,6 +80,7 @@ def copy_fact(env, from_row: int, new_row: int, batch_id) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.needs_real_file  # Phase 11 (G8): skipped only when the real CSV is absent
 def test_real_file_reconciles_with_baseline_totals(load_env):
     env = load_env
     extracted = run_extract(env.config, DEFAULT_SOURCE_FILE, force=True, max_reject_pct=Decimal(5),

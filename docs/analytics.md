@@ -2,7 +2,7 @@
 
 **Project:** PostgreSQL Sales Data Warehouse
 **Phase:** 10 – Reporting & Analytical SQL
-**Status:** Implemented and verified in the cloud (2026-12-30); local Windows verification pending.
+**Status:** Implemented and verified in the cloud (2026-12-30) and on Windows 11 (1,176 tests passed, as reported by the project owner); committed in `9d8eb1b`.
 
 The analytical layer answers business questions BR-01 … BR-15 ([business_requirements.md](business_requirements.md)) directly from the star schema. It is **23 read-only SQL reports** in `sql/analytics/` plus a small Python runner (`src/analytics/`). It adds **no** table, view, index, materialized view, dependency or server setting, and it changes no warehouse measure or Phase 1–9 behaviour.
 

@@ -12,6 +12,11 @@ Safety rules:
 * Phase 5 load tests use ``load_env``: a unique source name per test (``t5_``
   prefix), and a guarded per-test cleanup of the loads, facts, test-source
   watermarks and dimension rows the test created (decision P5-12).
+* Phase 11 (G13): the TEST_DB_* configuration itself refuses a name that does
+  not end with "_test" or equals DB_NAME, before any connection.
+* Phase 11 (G8): tests marked ``needs_real_file`` are skipped, with a clear
+  reason, when the uncommitted real Superstore CSV is absent; a present but
+  changed file still runs and fails (see tests/integration/real_file.py).
 """
 
 from __future__ import annotations
@@ -29,7 +34,13 @@ import psycopg
 import pytest
 from dotenv import load_dotenv
 
-from src.database.config import DEFAULT_ENV_FILE, TEST_PREFIX, DatabaseConfig, load_database_config
+from src.database.config import (
+    DEFAULT_ENV_FILE,
+    TEST_PREFIX,
+    ConfigurationError,
+    DatabaseConfig,
+    load_database_config,
+)
 from src.database.connection import get_connection
 from src.database.init_db import initialise_database
 from src.etl import extract_stage
@@ -37,8 +48,27 @@ from src.etl.extract_stage import ExtractResult, run_extract
 from src.etl.load_warehouse import LoadResult, run_load
 from tests.csv_factory import write_csv
 from tests.integration.cleanup import TEST_SOURCE_PREFIX, cleanup_batches, cleanup_loads
+from tests.integration.real_file import MARKER as REAL_FILE_MARKER
+from tests.integration.real_file import real_file_skip_reason
 
 pytestmark = pytest.mark.integration
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers", f"{REAL_FILE_MARKER}: needs the uncommitted real Superstore CSV; skipped when it is absent"
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip only the real-file tests, and only when the file is absent (Phase 11, G8)."""
+    reason = real_file_skip_reason()
+    if reason is None:
+        return
+    skip = pytest.mark.skip(reason=reason)
+    for item in items:
+        if item.get_closest_marker(REAL_FILE_MARKER) is not None:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")
@@ -48,7 +78,10 @@ def test_db_config() -> DatabaseConfig:
         load_dotenv(DEFAULT_ENV_FILE, override=False)
     if not os.environ.get(TEST_PREFIX + "NAME", "").strip():
         pytest.skip("Integration tests skipped: TEST_DB_NAME is not configured.")
-    config = load_database_config(prefix=TEST_PREFIX, env_file=None)
+    try:
+        config = load_database_config(prefix=TEST_PREFIX, env_file=None)  # Phase 11: refuses unsafe names
+    except ConfigurationError as exc:
+        pytest.exit(f"Refusing to run integration tests: {exc}", returncode=2)
     if not config.dbname.endswith("_test"):
         pytest.exit(
             f"Refusing to run integration tests: TEST_DB_NAME={config.dbname!r} must end with '_test'.",
